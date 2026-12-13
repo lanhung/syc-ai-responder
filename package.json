@@ -9,6 +9,7 @@
     "dev:server": "tsx watch server/index.ts",
     "start:server": "tsx server/index.ts",
     "build": "tsc -b && vite build",
+    "test": "node --import tsx --test tests/core.test.ts",
     "lint": "oxlint",
     "preview": "vite preview"
   },

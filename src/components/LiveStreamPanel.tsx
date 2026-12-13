@@ -1,5 +1,5 @@
 import { Camera, Send, Sparkles, Trash2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ScreenFrame, TranscriptSegment } from '../shared/types';
 
 interface LiveStreamPanelProps {
@@ -8,8 +8,11 @@ interface LiveStreamPanelProps {
   windowMinutes: number;
   onChangeWindowMinutes: (mins: number) => void;
   onClearTranscript: () => void;
+  manualDraft: string;
+  onChangeManualDraft: (val: string) => void;
   onAddManualLine: (text: string) => void;
-  onLoadDemoScenario: () => void;
+  onEnterDemoMode: () => void;
+  isDemoMode: boolean;
   screenFrames: ScreenFrame[];
   isVisionActive: boolean;
   onCaptureSnapshotNow: () => void;
@@ -22,34 +25,55 @@ export function LiveStreamPanel({
   windowMinutes,
   onChangeWindowMinutes,
   onClearTranscript,
+  manualDraft,
+  onChangeManualDraft,
   onAddManualLine,
-  onLoadDemoScenario,
+  onEnterDemoMode,
+  isDemoMode,
   screenFrames,
   isVisionActive,
   onCaptureSnapshotNow,
   onClearFrames,
 }: LiveStreamPanelProps) {
-  const [draft, setDraft] = useState('');
   const feedEndRef = useRef<HTMLDivElement | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const latestSegmentTs =
+    segments.length > 0 ? segments[segments.length - 1].timestamp : 0;
+
+  const { visibleSegments, archivedCount } = useMemo(() => {
+    const referenceNow = Math.max(nowMs, latestSegmentTs);
+    const cutoff = referenceNow - windowMinutes * 60 * 1000;
+    const inWindow = segments.filter((s) => s.timestamp >= cutoff);
+    return {
+      visibleSegments: inWindow,
+      archivedCount: Math.max(0, segments.length - inWindow.length),
+    };
+  }, [segments, windowMinutes, nowMs, latestSegmentTs]);
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [segments.length, interimText]);
+  }, [visibleSegments.length, interimText]);
 
   const submitManual = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = draft.trim();
+    const cleaned = manualDraft.trim();
     if (!cleaned) return;
     onAddManualLine(cleaned);
-    setDraft('');
+    onChangeManualDraft('');
   };
 
   return (
     <aside className="stream-panel" aria-label="实时语音与视觉上下文流">
       <div className="panel-header">
         <div className="panel-heading">
-          <span>实时多模态缓冲池</span>
-          <span className="badge-count">{segments.length}</span>
+          <span>实时对话流</span>
+          <span className="badge-count">{visibleSegments.length}</span>
         </div>
         <div className="panel-controls">
           <select
@@ -76,31 +100,23 @@ export function LiveStreamPanel({
         </div>
       </div>
 
-      {(isVisionActive || screenFrames.length > 0) && (
+      {isVisionActive && (
         <div className="vision-strip">
           <div className="vision-strip-header">
-            <span>
-              屏幕视觉关键帧（{screenFrames.length} 帧在缓冲中）
-            </span>
+            <span>共享屏幕已开启（缓冲 {screenFrames.length} 帧）</span>
             <div className="panel-controls">
-              {isVisionActive && (
-                <button
-                  id="btn-snap-now"
-                  type="button"
-                  className="ghost-btn"
-                  onClick={onCaptureSnapshotNow}
-                  title="立刻截取当前画面"
-                >
-                  <Camera size={12} />
-                  <span>立刻抓帧</span>
-                </button>
-              )}
+              <button
+                id="btn-snap-now"
+                type="button"
+                className="ghost-btn"
+                onClick={onCaptureSnapshotNow}
+                title="立刻截取当前画面"
+              >
+                <Camera size={12} />
+                <span>立刻抓帧</span>
+              </button>
               {screenFrames.length > 0 && (
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  onClick={onClearFrames}
-                >
+                <button type="button" className="ghost-btn" onClick={onClearFrames}>
                   清空
                 </button>
               )}
@@ -123,39 +139,47 @@ export function LiveStreamPanel({
               ))}
             </div>
           ) : (
-            <div className="field-help">等待画面变化或触发瞬间自动采样…</div>
+            <div className="field-help">待命：按提词键瞬间或画面变化时自动截屏</div>
           )}
         </div>
       )}
 
       <div className="transcript-feed">
-        {segments.length === 0 && !interimText ? (
+        {archivedCount > 0 && (
+          <div className="archived-hint">
+            已隐藏 {archivedCount} 条超出「最近 {windowMinutes} 分钟」窗口的较早记录（不随本次提词发送）
+          </div>
+        )}
+
+        {visibleSegments.length === 0 && !interimText ? (
           <div className="empty-stream">
             <p>
-              点击顶部「开始监听」实时转写会议对话，或直接在下方输入对方刚说的话。
+              点击顶部「麦克风转写」实时收音（戴耳机开会若未录到远端声音，可直接用下方手动补录）。
             </p>
-            <button
-              id="btn-load-demo"
-              type="button"
-              className="ctrl-btn"
-              onClick={onLoadDemoScenario}
-            >
-              <Sparkles size={14} />
-              <span>载入模拟评审场景（含会议资料）</span>
-            </button>
+            {!isDemoMode && (
+              <button
+                id="btn-load-demo"
+                type="button"
+                className="ctrl-btn"
+                onClick={onEnterDemoMode}
+              >
+                <Sparkles size={14} />
+                <span>体验排版演示（不消耗 Key）</span>
+              </button>
+            )}
           </div>
         ) : (
           <>
-            {segments.map((seg) => (
+            {visibleSegments.map((seg) => (
               <div key={seg.id} className="transcript-row">
                 <div className="transcript-meta">
                   <span>
                     {seg.speaker ||
                       (seg.source === 'mic'
-                        ? '语音监听'
+                        ? '麦克风转写'
                         : seg.source === 'manual'
-                          ? '手动记录'
-                          : '模拟对话')}
+                          ? '手动补录'
+                          : '示例对话')}
                   </span>
                   <span>
                     {new Date(seg.timestamp).toLocaleTimeString('zh-CN', {
@@ -186,9 +210,9 @@ export function LiveStreamPanel({
           id="input-manual-utterance"
           type="text"
           className="manual-input"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder="手动补录对方提问或备注（回车加入流）…"
+          value={manualDraft}
+          onChange={(e) => onChangeManualDraft(e.target.value)}
+          placeholder="手动补录对方提问（回车加入流，直接按提词键也会自动带入）…"
         />
         <button
           id="btn-send-manual"

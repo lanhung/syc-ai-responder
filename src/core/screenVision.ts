@@ -6,7 +6,7 @@ export interface ScreenVisionCallbacks {
 }
 
 export interface ScreenVisionOptions {
-  /** Sampling interval in ms when auto-sampling is enabled */
+  /** Sampling interval in ms when auto-sampling is enabled; 0 means capture on trigger only */
   intervalMs: number;
   /** Maximum width for compressed JPEG frames */
   maxWidth: number;
@@ -17,11 +17,34 @@ export interface ScreenVisionOptions {
 }
 
 const DEFAULT_OPTIONS: ScreenVisionOptions = {
-  intervalMs: 4500,
+  intervalMs: 5000,
   maxWidth: 1024,
   jpegQuality: 0.72,
   changeThreshold: 4.5,
 };
+
+/**
+ * Deduplicates frames by exact JPEG payload while keeping the most recent occurrence
+ * of each unique frame, then caps to `maxFrames` (default 1).
+ */
+export function dedupeScreenFrames(
+  frames: ScreenFrame[],
+  maxFrames: number,
+): ScreenFrame[] {
+  if (frames.length === 0 || maxFrames <= 0) return [];
+  const seen = new Set<string>();
+  const reversedUnique: ScreenFrame[] = [];
+
+  for (let i = frames.length - 1; i >= 0; i -= 1) {
+    const frame = frames[i];
+    if (!frame.base64Jpeg || seen.has(frame.base64Jpeg)) continue;
+    seen.add(frame.base64Jpeg);
+    reversedUnique.push(frame);
+    if (reversedUnique.length >= maxFrames) break;
+  }
+
+  return reversedUnique.reverse();
+}
 
 /**
  * Captures shared screen / meeting window frames into the unified multimodal stream.
@@ -34,6 +57,7 @@ export class ScreenVisionEngine {
   private diffCanvas: HTMLCanvasElement | null = null;
   private prevSignature: Uint8Array | null = null;
   private timerId: number | null = null;
+  private initialTimerId: number | null = null;
   private options: ScreenVisionOptions;
   private callbacks: ScreenVisionCallbacks;
 
@@ -53,21 +77,35 @@ export class ScreenVisionEngine {
   }
 
   public isActive(): boolean {
-    return Boolean(this.stream && this.stream.active);
+    if (!this.stream || !this.stream.active) return false;
+    const tracks = this.stream.getVideoTracks();
+    return tracks.length > 0 && tracks.some((t) => t.readyState === 'live');
   }
 
   public updateOptions(partial: Partial<ScreenVisionOptions>): void {
     const prevInterval = this.options.intervalMs;
     this.options = { ...this.options, ...partial };
-    if (this.isActive() && partial.intervalMs !== undefined && partial.intervalMs !== prevInterval) {
+    if (
+      this.isActive() &&
+      partial.intervalMs !== undefined &&
+      partial.intervalMs !== prevInterval
+    ) {
       this.resetInterval();
     }
   }
 
   public async start(): Promise<boolean> {
     if (!ScreenVisionEngine.isSupported()) {
-      this.callbacks.onStateChange(false, '当前浏览器不支持屏幕共享视觉捕获（getDisplayMedia）。');
+      this.callbacks.onStateChange(
+        false,
+        '当前浏览器不支持屏幕共享视觉捕获（getDisplayMedia）。',
+      );
       return false;
+    }
+
+    // Ensure any previous session is completely torn down first
+    if (this.stream) {
+      this.stop();
     }
 
     try {
@@ -101,16 +139,24 @@ export class ScreenVisionEngine {
       }
 
       this.callbacks.onStateChange(true);
-      // Capture initial frame immediately once video metadata is ready
-      window.setTimeout(() => {
-        this.captureFrame('interval', true);
-      }, 250);
+
+      // Only pre-capture a frame when periodic auto-sampling is enabled.
+      // When intervalMs === 0 ("capture on trigger only"), stay at 0 frames until triggered.
+      if (this.options.intervalMs > 0) {
+        this.initialTimerId = window.setTimeout(() => {
+          this.initialTimerId = null;
+          if (this.isActive()) {
+            this.captureFrame('interval', true);
+          }
+        }, 250);
+      }
+
       this.resetInterval();
       return true;
     } catch (err) {
       const msg =
         err instanceof DOMException && err.name === 'NotAllowedError'
-          ? undefined // user canceled picker
+          ? undefined
           : err instanceof Error
             ? err.message
             : '无法启动屏幕视觉捕获';
@@ -121,12 +167,19 @@ export class ScreenVisionEngine {
   }
 
   public stop(): void {
+    if (this.initialTimerId !== null) {
+      window.clearTimeout(this.initialTimerId);
+      this.initialTimerId = null;
+    }
     if (this.timerId !== null) {
       window.clearInterval(this.timerId);
       this.timerId = null;
     }
     if (this.stream) {
-      this.stream.getTracks().forEach((t) => t.stop());
+      for (const track of this.stream.getTracks()) {
+        track.onended = null;
+        track.stop();
+      }
       this.stream = null;
     }
     if (this.videoEl) {
@@ -137,26 +190,25 @@ export class ScreenVisionEngine {
     this.callbacks.onStateChange(false);
   }
 
-  /**
-   * Forces a fresh frame capture (e.g. right when the user presses the trigger button).
-   */
   public captureFrame(
     reason: ScreenFrame['reason'] = 'trigger',
     force = false,
   ): ScreenFrame | null {
-    if (!this.videoEl || !this.captureCanvas || !this.diffCanvas) return null;
+    if (!this.isActive() || !this.videoEl || !this.captureCanvas || !this.diffCanvas) {
+      return null;
+    }
     const vw = this.videoEl.videoWidth;
     const vh = this.videoEl.videoHeight;
     if (!vw || !vh) return null;
 
-    // 1. Check perceptual change unless forced
     const diffCtx = this.diffCanvas.getContext('2d', { willReadFrequently: true });
     if (!diffCtx) return null;
     diffCtx.drawImage(this.videoEl, 0, 0, 32, 18);
     const smallData = diffCtx.getImageData(0, 0, 32, 18).data;
     const signature = new Uint8Array(32 * 18);
     for (let i = 0, p = 0; i < signature.length; i++, p += 4) {
-      signature[i] = (smallData[p] * 77 + smallData[p + 1] * 150 + smallData[p + 2] * 29) >> 8;
+      signature[i] =
+        (smallData[p] * 77 + smallData[p + 1] * 150 + smallData[p + 2] * 29) >> 8;
     }
 
     let changed = true;
@@ -172,7 +224,6 @@ export class ScreenVisionEngine {
     if (!changed) return null;
     this.prevSignature = signature;
 
-    // 2. Render compressed JPEG
     const scale = Math.min(1, this.options.maxWidth / vw);
     const outW = Math.round(vw * scale);
     const outH = Math.round(vh * scale);
@@ -204,7 +255,7 @@ export class ScreenVisionEngine {
       window.clearInterval(this.timerId);
       this.timerId = null;
     }
-    if (this.options.intervalMs <= 0) return; // "on-trigger only" mode
+    if (this.options.intervalMs <= 0) return;
     this.timerId = window.setInterval(() => {
       if (this.isActive()) {
         this.captureFrame('interval', false);

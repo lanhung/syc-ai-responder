@@ -1,20 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LiveStreamPanel } from './components/LiveStreamPanel';
 import { PrepDocsDrawer } from './components/PrepDocsDrawer';
-import { SettingsDrawer, type AppSettings } from './components/SettingsDrawer';
+import {
+  SettingsDrawer,
+  type AppSettings,
+  type SettingsTab,
+} from './components/SettingsDrawer';
 import { TeleprompterStage, type CueRecord } from './components/TeleprompterStage';
 import { TopBar } from './components/TopBar';
 import { fetchServerHealth, streamTeleprompterCue } from './core/apiClient';
-import { createSampleSegments, SAMPLE_PREP_DOC } from './core/docLoader';
-import { ScreenVisionEngine } from './core/screenVision';
+import {
+  createSampleSegments,
+  estimateRequestPayloadBytes,
+  formatMiB,
+  MAX_REQUEST_PAYLOAD_BYTES,
+  SAMPLE_PREP_DOC,
+} from './core/docLoader';
+import { dedupeScreenFrames, ScreenVisionEngine } from './core/screenVision';
 import { SpeechEngine, type SpeechLanguage } from './core/speechEngine';
 import {
   DEFAULT_TRIGGER_BINDING,
+  DoubleTapGate,
   isEditableTarget,
   matchesBinding,
   type TriggerBinding,
 } from './core/triggerManager';
 import type {
+  ModelId,
   PrepDocument,
   PromptMode,
   ScreenFrame,
@@ -22,46 +34,130 @@ import type {
 } from './shared/types';
 
 const STORAGE_KEYS = {
-  settings: 'cueflow.settings.v1',
+  prefs: 'cueflow.prefs.v2',
   trigger: 'cueflow.trigger.v1',
-  role: 'cueflow.role.v1',
+  savedKeys: 'cueflow.keys.v1',
 };
+
+const MAX_RETAIN_MS = 15 * 60 * 1000; // Keep at most 15 minutes in memory
+const MAX_RETAIN_ITEMS = 200;
 
 const DEFAULT_SETTINGS: AppSettings = {
-  apiKey: '',
-  model: 'gemini-4-neon',
-  thinkingLevel: 'LOW',
+  geminiApiKey: '',
+  deepseekApiKey: '',
+  rememberKeysLocally: false,
+  model: 'gemini-3.5-flash-lite',
+  thinkingLevel: 'MINIMAL',
   replyLanguage: 'auto',
-  demoMode: false,
   visionIntervalMs: 5000,
-  visionMaxFrames: 2,
+  visionMaxFrames: 1,
 };
 
-function loadFromStorage<T>(key: string, fallback: T): T {
+interface PersistedPrefs {
+  model?: ModelId;
+  thinkingLevel?: AppSettings['thinkingLevel'];
+  replyLanguage?: AppSettings['replyLanguage'];
+  visionIntervalMs?: number;
+  visionMaxFrames?: number;
+  rememberKeysLocally?: boolean;
+  userCustomizedModel?: boolean;
+}
+
+function loadInitialSettings(): { settings: AppSettings; userCustomizedModel: boolean } {
   try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return fallback;
-    return { ...fallback, ...JSON.parse(raw) };
+    const rawPrefs = localStorage.getItem(STORAGE_KEYS.prefs);
+    const prefs: PersistedPrefs = rawPrefs ? JSON.parse(rawPrefs) : {};
+    let geminiApiKey = '';
+    let deepseekApiKey = '';
+
+    if (prefs.rememberKeysLocally) {
+      const rawKeys = localStorage.getItem(STORAGE_KEYS.savedKeys);
+      if (rawKeys) {
+        const parsed = JSON.parse(rawKeys) as {
+          geminiApiKey?: string;
+          deepseekApiKey?: string;
+        };
+        geminiApiKey = parsed.geminiApiKey || '';
+        deepseekApiKey = parsed.deepseekApiKey || '';
+      }
+    }
+
+    return {
+      settings: {
+        ...DEFAULT_SETTINGS,
+        model: prefs.model || DEFAULT_SETTINGS.model,
+        thinkingLevel: prefs.thinkingLevel || DEFAULT_SETTINGS.thinkingLevel,
+        replyLanguage: prefs.replyLanguage || DEFAULT_SETTINGS.replyLanguage,
+        visionIntervalMs:
+          typeof prefs.visionIntervalMs === 'number'
+            ? prefs.visionIntervalMs
+            : DEFAULT_SETTINGS.visionIntervalMs,
+        visionMaxFrames:
+          typeof prefs.visionMaxFrames === 'number'
+            ? prefs.visionMaxFrames
+            : DEFAULT_SETTINGS.visionMaxFrames,
+        rememberKeysLocally: Boolean(prefs.rememberKeysLocally),
+        geminiApiKey,
+        deepseekApiKey,
+      },
+      userCustomizedModel: Boolean(prefs.userCustomizedModel),
+    };
   } catch {
-    return fallback;
+    return { settings: DEFAULT_SETTINGS, userCustomizedModel: false };
   }
 }
 
-export default function App() {
-  const [settings, setSettings] = useState<AppSettings>(() =>
-    loadFromStorage(STORAGE_KEYS.settings, DEFAULT_SETTINGS),
-  );
-  const [triggerBinding, setTriggerBinding] = useState<TriggerBinding>(() =>
-    loadFromStorage(STORAGE_KEYS.trigger, DEFAULT_TRIGGER_BINDING),
-  );
-  const [userRole, setUserRole] = useState<string>(
-    () => localStorage.getItem(STORAGE_KEYS.role) || '',
-  );
+function loadTriggerBinding(): TriggerBinding {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.trigger);
+    if (!raw) return DEFAULT_TRIGGER_BINDING;
+    return { ...DEFAULT_TRIGGER_BINDING, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_TRIGGER_BINDING;
+  }
+}
 
-  const [hasServerApiKey, setHasServerApiKey] = useState(false);
-  const [notice, setNotice] = useState<{ text: string; kind: 'error' | 'info' } | null>(
-    null,
+function pruneSegments(list: TranscriptSegment[]): TranscriptSegment[] {
+  const cutoff = Date.now() - MAX_RETAIN_MS;
+  const fresh = list.filter((s) => s.timestamp >= cutoff);
+  return fresh.length > MAX_RETAIN_ITEMS ? fresh.slice(-MAX_RETAIN_ITEMS) : fresh;
+}
+
+interface RealSessionBackup {
+  userRole: string;
+  prepDocs: PrepDocument[];
+  segments: TranscriptSegment[];
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<AppSettings>(
+    () => loadInitialSettings().settings,
   );
+  const [userCustomizedModel, setUserCustomizedModel] = useState<boolean>(
+    () => loadInitialSettings().userCustomizedModel,
+  );
+  const userCustomizedModelRef = useRef(userCustomizedModel);
+  useEffect(() => {
+    userCustomizedModelRef.current = userCustomizedModel;
+  }, [userCustomizedModel]);
+  const [triggerBinding, setTriggerBinding] = useState<TriggerBinding>(loadTriggerBinding);
+
+  // Per-session meeting role (never polluted across meetings by demo mode)
+  const [userRole, setUserRole] = useState<string>('');
+
+  // Ephemeral demo state — NEVER persisted to localStorage
+  const [isDemoMode, setIsDemoMode] = useState(false);
+  const realSessionBackupRef = useRef<RealSessionBackup | null>(null);
+
+  const [hasServerGeminiKey, setHasServerGeminiKey] = useState(false);
+  const [hasServerDeepSeekKey, setHasServerDeepSeekKey] = useState(false);
+  const [maxPayloadBytes, setMaxPayloadBytes] = useState(MAX_REQUEST_PAYLOAD_BYTES);
+
+  const [notice, setNotice] = useState<{
+    text: string;
+    kind: 'error' | 'info';
+    showExitDemo?: boolean;
+  } | null>(null);
 
   // Audio & Speech state
   const [isListening, setIsListening] = useState(false);
@@ -69,6 +165,7 @@ export default function App() {
   const [audioLevel, setAudioLevel] = useState(0);
   const [interimText, setInterimText] = useState('');
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
+  const [manualDraft, setManualDraft] = useState('');
   const [windowMinutes, setWindowMinutes] = useState(3);
 
   // Screen Vision state
@@ -79,6 +176,7 @@ export default function App() {
   const [prepDocs, setPrepDocs] = useState<PrepDocument[]>([]);
   const [docsDrawerOpen, setDocsDrawerOpen] = useState(false);
   const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('model');
   const [isRecordingKey, setIsRecordingKey] = useState(false);
   const [compactMode, setCompactMode] = useState(false);
 
@@ -93,16 +191,37 @@ export default function App() {
   const speechEngineRef = useRef<SpeechEngine | null>(null);
   const visionEngineRef = useRef<ScreenVisionEngine | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const lastTapAtRef = useRef<number>(0);
+  const doubleTapGateRef = useRef(new DoubleTapGate(450));
 
-  // Persist user settings
+  // Persist non-secret preferences; only persist keys when user explicitly opts in
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(settings));
+      const prefs: PersistedPrefs = {
+        model: settings.model,
+        thinkingLevel: settings.thinkingLevel,
+        replyLanguage: settings.replyLanguage,
+        visionIntervalMs: settings.visionIntervalMs,
+        visionMaxFrames: settings.visionMaxFrames,
+        rememberKeysLocally: settings.rememberKeysLocally,
+        userCustomizedModel,
+      };
+      localStorage.setItem(STORAGE_KEYS.prefs, JSON.stringify(prefs));
+
+      if (settings.rememberKeysLocally) {
+        localStorage.setItem(
+          STORAGE_KEYS.savedKeys,
+          JSON.stringify({
+            geminiApiKey: settings.geminiApiKey,
+            deepseekApiKey: settings.deepseekApiKey,
+          }),
+        );
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.savedKeys);
+      }
     } catch {
       // ignore storage quota errors
     }
-  }, [settings]);
+  }, [settings, userCustomizedModel]);
 
   useEffect(() => {
     try {
@@ -112,25 +231,30 @@ export default function App() {
     }
   }, [triggerBinding]);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.role, userRole);
-    } catch {
-      // ignore
-    }
-  }, [userRole]);
-
-  // Check backend health & API key presence on startup
+  // Check backend health & sync server default model if user hasn't customized one
   useEffect(() => {
     void fetchServerHealth().then((health) => {
       if (!health) {
         setNotice({
           kind: 'error',
-          text: '未能连接到本地 API 代理服务（port 3001），请确认已通过 npm run dev 启动。',
+          text: '未能连接到本地 API 代理服务，请确认后端服务已启动。',
         });
         return;
       }
-      setHasServerApiKey(health.hasServerApiKey);
+      setHasServerGeminiKey(health.hasServerApiKey);
+      setHasServerDeepSeekKey(Boolean(health.hasServerDeepSeekKey));
+      if (health.maxPayloadBytes) {
+        setMaxPayloadBytes(Math.min(MAX_REQUEST_PAYLOAD_BYTES, health.maxPayloadBytes - 2 * 1024 * 1024));
+      }
+      if (!userCustomizedModelRef.current && health.defaultModel) {
+        const defaultThinking =
+          health.defaultModel === 'gemini-3.5-flash-lite' ? 'MINIMAL' : 'LOW';
+        setSettings((prev) => ({
+          ...prev,
+          model: health.defaultModel,
+          thinkingLevel: defaultThinking,
+        }));
+      }
     });
   }, []);
 
@@ -138,15 +262,17 @@ export default function App() {
   useEffect(() => {
     const engine = new SpeechEngine({
       onFinalSegment: (text) => {
-        setSegments((prev) => [
-          ...prev,
-          {
-            id: `mic-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            text,
-            timestamp: Date.now(),
-            source: 'mic',
-          },
-        ]);
+        setSegments((prev) =>
+          pruneSegments([
+            ...prev,
+            {
+              id: `mic-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              text,
+              timestamp: Date.now(),
+              source: 'mic',
+            },
+          ]),
+        );
       },
       onInterimText: setInterimText,
       onAudioLevel: setAudioLevel,
@@ -163,15 +289,19 @@ export default function App() {
     };
   }, []);
 
-  // Initialize ScreenVisionEngine
+  // Initialize ScreenVisionEngine — ALWAYS clear cached frames on stop!
   useEffect(() => {
     const vision = new ScreenVisionEngine(
       {
         onFrameCaptured: (frame) => {
-          setScreenFrames((prev) => [...prev, frame].slice(-6));
+          setScreenFrames((prev) => [...prev, frame].slice(-4));
         },
         onStateChange: (active, err) => {
           setIsVisionActive(active);
+          if (!active) {
+            // Guarantees stopped sharing (manual or browser bar) never leaks old screenshots
+            setScreenFrames([]);
+          }
           if (err) {
             setNotice({ kind: 'error', text: err });
           }
@@ -212,8 +342,10 @@ export default function App() {
     if (!vision) return;
     if (isVisionActive) {
       vision.stop();
+      setScreenFrames([]);
     } else {
       setNotice(null);
+      setScreenFrames([]); // Fresh share never inherits previous frames
       await vision.start();
     }
   }, [isVisionActive]);
@@ -223,59 +355,127 @@ export default function App() {
   }, []);
 
   const handleAddManualLine = useCallback((text: string) => {
-    setSegments((prev) => [
-      ...prev,
-      {
-        id: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        text,
-        timestamp: Date.now(),
-        source: 'manual',
-      },
-    ]);
+    setSegments((prev) =>
+      pruneSegments([
+        ...prev,
+        {
+          id: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          text,
+          timestamp: Date.now(),
+          source: 'manual',
+        },
+      ]),
+    );
   }, []);
 
-  const handleLoadDemoScenario = useCallback(() => {
-    setSegments(createSampleSegments());
-    setPrepDocs((prev) =>
-      prev.some((d) => d.id === SAMPLE_PREP_DOC.id) ? prev : [SAMPLE_PREP_DOC, ...prev],
-    );
-    setUserRole((prev) =>
-      prev.trim()
-        ? prev
-        : '我是该项目的技术负责人，目标是说服评审组先通过 4 周 Web/PWA 原型立项，并打消他们对延迟与视觉成本的顾虑。',
-    );
-    if (!settings.apiKey.trim() && !hasServerApiKey && !settings.demoMode) {
-      setSettings((prev) => ({ ...prev, demoMode: true }));
-      setNotice({
-        kind: 'info',
-        text: '已载入模拟会议场景并自动开启「演示模式」（随时可在右上角设置填入 Gemini API Key 切换真实 Gemini 4 Neon）。',
-      });
-    } else {
-      setNotice({
-        kind: 'info',
-        text: '已载入模拟评审对话与立项备忘资料，点击「立即提词」或按触发快捷键即可测试！',
-      });
+  // Isolated Demo Mode: snapshots real session on enter, restores cleanly on exit
+  const handleEnterDemoMode = useCallback(() => {
+    if (!isDemoMode) {
+      realSessionBackupRef.current = {
+        userRole,
+        prepDocs,
+        segments,
+      };
     }
-  }, [settings.apiKey, settings.demoMode, hasServerApiKey]);
+    setIsDemoMode(true);
+    setSegments(createSampleSegments());
+    setPrepDocs([SAMPLE_PREP_DOC]);
+    setUserRole('演示体验角色（退出演示后自动恢复原有设置）');
+    setNotice({
+      kind: 'info',
+      text: '已进入「排版演示模式」（不消耗真实 API Key，不会混入正式会议资料）。点击「立即提词」即可预览排版。',
+      showExitDemo: true,
+    });
+  }, [isDemoMode, userRole, prepDocs, segments]);
+
+  const handleExitDemoMode = useCallback(() => {
+    const backup = realSessionBackupRef.current;
+    setIsDemoMode(false);
+    if (backup) {
+      setUserRole(backup.userRole);
+      setPrepDocs(backup.prepDocs);
+      setSegments(backup.segments);
+      realSessionBackupRef.current = null;
+    } else {
+      setUserRole('');
+      setPrepDocs((prev) => prev.filter((d) => d.id !== SAMPLE_PREP_DOC.id));
+      setSegments((prev) => prev.filter((s) => s.source !== 'demo'));
+    }
+    setHistory((prev) => prev.filter((c) => !c.isDemo));
+    setNotice(null);
+  }, []);
+
+  const handleUpdateSettings = useCallback(
+    (patch: Partial<AppSettings>) => {
+      if (patch.model !== undefined) {
+        setUserCustomizedModel(true);
+      }
+      setSettings((prev) => ({ ...prev, ...patch }));
+      // Auto-exit demo mode as soon as user enters a real API key
+      if (
+        isDemoMode &&
+        ((patch.geminiApiKey && patch.geminiApiKey.trim().length > 8) ||
+          (patch.deepseekApiKey && patch.deepseekApiKey.trim().length > 8))
+      ) {
+        handleExitDemoMode();
+      }
+    },
+    [isDemoMode, handleExitDemoMode],
+  );
 
   const handleStopStreaming = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
     setIsStreaming(false);
+
+    // Finalize or drop empty aborted placeholder so UI never hangs on "思考中..."
+    setHistory((prev) => {
+      const next: CueRecord[] = [];
+      for (const item of prev) {
+        if (item.status === 'streaming') {
+          if (item.text.trim()) {
+            next.push({ ...item, status: 'aborted' });
+          }
+          // Empty canceled placeholder is removed cleanly
+        } else {
+          next.push(item);
+        }
+      }
+      return next;
+    });
   }, []);
 
   const handleTriggerCue = useCallback(async () => {
-    // Cancel any in-flight stream cleanly so rapid button presses stay ultra-responsive
-    abortRef.current?.abort();
+    // End-to-end browser-side timer starts immediately on press (before screen snapshot or fetch)
+    const pressStartedAt = performance.now();
+
+    // Cancel any previous in-flight stream and clean up empty placeholder
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+
     const controller = new AbortController();
     abortRef.current = controller;
 
-    setNotice(null);
-    setIsStreaming(true);
+    // If user typed a question in the manual box without hitting Enter yet, commit it once
+    let workingSegments = segments;
+    const pendingDraft = manualDraft.trim();
+    if (pendingDraft) {
+      const committed: TranscriptSegment = {
+        id: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        text: pendingDraft,
+        timestamp: Date.now(),
+        source: 'manual',
+      };
+      workingSegments = pruneSegments([...segments, committed]);
+      setSegments(workingSegments);
+      setManualDraft('');
+    }
 
-    // Filter rolling transcript to configured window + include live interim text
+    // Filter recent rolling transcript window + live interim text
     const cutoff = Date.now() - windowMinutes * 60 * 1000;
-    const recentSegments = segments.filter((s) => s.timestamp >= cutoff);
+    const recentSegments = workingSegments.filter((s) => s.timestamp >= cutoff);
     if (interimText.trim()) {
       recentSegments.push({
         id: 'interim-live',
@@ -286,55 +486,81 @@ export default function App() {
       });
     }
 
-    // Grab an up-to-the-second screen snapshot if screen vision is active
-    let framesToSend = [...screenFrames];
+    // Strictly include screen frames ONLY while sharing is actively live, and deduplicate
+    let framesToSend: ScreenFrame[] = [];
     if (visionEngineRef.current?.isActive()) {
       const fresh = visionEngineRef.current.captureFrame('trigger', true);
-      if (fresh) {
-        framesToSend = [...framesToSend, fresh];
-      }
+      const combined = fresh ? [...screenFrames, fresh] : [...screenFrames];
+      framesToSend = dedupeScreenFrames(combined, settings.visionMaxFrames);
     }
-    framesToSend = framesToSend.slice(-settings.visionMaxFrames);
 
-    // Auto-fallback hint if user hasn't configured an API key and demoMode is off
-    const effectiveDemo = settings.demoMode;
+    // Filter out disabled docs BEFORE encoding / sending to backend
+    const enabledDocs = prepDocs.filter((d) => d.enabled);
+
+    // Pre-submit encoded payload size guard (avoids hitting 413 HTML errors)
+    const estBytes = estimateRequestPayloadBytes(enabledDocs, recentSegments, framesToSend);
+    if (estBytes > maxPayloadBytes) {
+      abortRef.current = null;
+      setNotice({
+        kind: 'error',
+        text: `本次请求总大小约 ${formatMiB(estBytes)}，超过传输上限（${formatMiB(maxPayloadBytes)}）。请在「会议资料」中取消勾选部分大文件或减少截屏帧数后重试。`,
+      });
+      return;
+    }
+
+    setNotice((prev) => (prev?.showExitDemo ? prev : null));
+    setIsStreaming(true);
+
     const cueId = `cue-${Date.now()}`;
     const placeholder: CueRecord = {
       id: cueId,
       createdAt: Date.now(),
       mode,
+      status: 'streaming',
       text: '',
-      model: effectiveDemo ? `${settings.model} (Demo)` : settings.model,
-      thinkingLevel: settings.thinkingLevel,
+      model: isDemoMode ? `${settings.model} (演示排版)` : settings.model,
+      thinkingLevel: settings.model === 'deepseek-chat' ? 'OFF' : settings.thinkingLevel,
       ttftMs: null,
       totalMs: null,
       frameCount: framesToSend.length,
-      docCount: prepDocs.filter((d) => d.enabled).length,
-      isDemo: effectiveDemo,
+      docCount: enabledDocs.length,
+      isDemo: isDemoMode,
     };
 
-    setHistory((prev) => [placeholder, ...prev].slice(0, 20));
+    // Clean any stale empty streaming item before prepending the new one
+    setHistory((prev) => [
+      placeholder,
+      ...prev.filter((item) => !(item.status === 'streaming' && !item.text.trim())),
+    ].slice(0, 20));
     setActiveCueId(cueId);
 
-    const startedAt = Date.now();
-    let firstTokenMs: number | null = null;
+    const activeApiKey =
+      settings.model === 'deepseek-chat'
+        ? settings.deepseekApiKey.trim() || undefined
+        : settings.geminiApiKey.trim() || undefined;
+
+    let browserTtftMs: number | null = null;
+    let receivedAnyText = false;
+    let encounteredError: string | null = null;
 
     try {
       await streamTeleprompterCue(
         {
-          apiKey: settings.apiKey.trim() || undefined,
+          apiKey: activeApiKey,
           model: settings.model,
           thinkingLevel: settings.thinkingLevel,
           mode,
-          demoMode: effectiveDemo,
+          demoMode: isDemoMode,
           userRole,
           replyLanguage: settings.replyLanguage,
-          prepDocs,
+          prepDocs: enabledDocs,
           transcript: recentSegments,
           customFocus: customFocus.trim() || undefined,
           screenFrames: framesToSend,
         },
         (event) => {
+          if (controller.signal.aborted) return;
+
           if (event.type === 'meta') {
             setHistory((prev) =>
               prev.map((item) =>
@@ -346,15 +572,17 @@ export default function App() {
                       frameCount: event.frameCount,
                       docCount: event.docCount,
                       isDemo: event.isDemo,
+                      note: event.note,
                     }
                   : item,
               ),
             );
           } else if (event.type === 'text') {
-            if (firstTokenMs === null) {
-              firstTokenMs = Date.now() - startedAt;
+            if (!receivedAnyText) {
+              receivedAnyText = true;
+              browserTtftMs = Math.round(performance.now() - pressStartedAt);
             }
-            const measuredTtft = firstTokenMs;
+            const measuredTtft = browserTtftMs;
             setHistory((prev) =>
               prev.map((item) =>
                 item.id === cueId
@@ -367,29 +595,74 @@ export default function App() {
               ),
             );
           } else if (event.type === 'done') {
+            const browserTotalMs = Math.round(performance.now() - pressStartedAt);
             setHistory((prev) =>
               prev.map((item) =>
                 item.id === cueId
                   ? {
                       ...item,
-                      totalMs: event.totalMs,
-                      ttftMs: event.ttftMs ?? item.ttftMs,
+                      status: item.text.trim() ? 'done' : 'empty',
+                      // Always keep browser-measured end-to-end TTFT & total duration
+                      ttftMs: browserTtftMs ?? item.ttftMs,
+                      totalMs: browserTotalMs,
                       usage: event.usage,
                     }
                   : item,
               ),
             );
           } else if (event.type === 'error') {
+            encounteredError = event.message;
             setNotice({ kind: 'error', text: event.message });
           }
         },
         controller.signal,
       );
+
+      // Finalize error state cleanly: if no text arrived and we had a previous valid cue, stay on it
+      if (encounteredError && !controller.signal.aborted) {
+        const errMsg = encounteredError;
+        setHistory((prev) => {
+          const target = prev.find((i) => i.id === cueId);
+          if (target && !target.text.trim()) {
+            const others = prev.filter((i) => i.id !== cueId);
+            if (others.length > 0) {
+              setActiveCueId(others[0].id);
+              return others;
+            }
+            return prev.map((i) =>
+              i.id === cueId ? { ...i, status: 'error', errorMessage: errMsg } : i,
+            );
+          }
+          return prev.map((i) =>
+            i.id === cueId ? { ...i, status: 'aborted', errorMessage: errMsg } : i,
+          );
+        });
+      }
     } catch (err) {
-      if (!(err instanceof DOMException && err.name === 'AbortError')) {
-        setNotice({
-          kind: 'error',
-          text: err instanceof Error ? err.message : '流式请求中断',
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setHistory((prev) => {
+          const target = prev.find((i) => i.id === cueId);
+          if (target && !target.text.trim()) {
+            const others = prev.filter((i) => i.id !== cueId);
+            if (others.length > 0) setActiveCueId(others[0].id);
+            return others;
+          }
+          return prev.map((i) => (i.id === cueId ? { ...i, status: 'aborted' } : i));
+        });
+      } else {
+        const msg = err instanceof Error ? err.message : '流式请求中断';
+        setNotice({ kind: 'error', text: msg });
+        setHistory((prev) => {
+          const others = prev.filter((i) => i.id !== cueId);
+          if (others.length > 0 && !receivedAnyText) {
+            setActiveCueId(others[0].id);
+            return others;
+          }
+          return prev.map((i) =>
+            i.id === cueId
+              ? { ...i, status: receivedAnyText ? 'aborted' : 'error', errorMessage: msg }
+              : i,
+          );
         });
       }
     } finally {
@@ -399,44 +672,44 @@ export default function App() {
       }
     }
   }, [
-    windowMinutes,
     segments,
+    manualDraft,
+    windowMinutes,
     interimText,
     screenFrames,
     settings,
-    mode,
-    userRole,
     prepDocs,
+    maxPayloadBytes,
+    mode,
+    isDemoMode,
+    userRole,
     customFocus,
   ]);
 
   // Global keyboard & Bluetooth HID button listener
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isRecordingKey) return;
+      // Pause trigger hotkey when drawers are open, while recording a key, or on key-hold repeat
+      if (isRecordingKey || docsDrawerOpen || settingsDrawerOpen || e.repeat) return;
       if (!matchesBinding(e, triggerBinding)) return;
 
-      // Allow plain keys (without modifiers) to work inside inputs only if it's a hardware media/volume key
       const isHardwareOnlyKey =
         triggerBinding.code.startsWith('AudioVolume') ||
         triggerBinding.code.startsWith('Media') ||
         triggerBinding.code === 'PageDown' ||
         triggerBinding.code === 'PageUp';
 
-      const hasModifier = triggerBinding.ctrlKey || triggerBinding.metaKey || triggerBinding.altKey;
+      const hasModifier =
+        triggerBinding.ctrlKey || triggerBinding.metaKey || triggerBinding.altKey;
+
       if (!hasModifier && !isHardwareOnlyKey && isEditableTarget(e.target)) {
         return;
       }
 
       e.preventDefault();
 
-      if (triggerBinding.requireDoubleTap) {
-        const now = Date.now();
-        if (now - lastTapAtRef.current > 450) {
-          lastTapAtRef.current = now;
-          return;
-        }
-        lastTapAtRef.current = 0;
+      if (!doubleTapGateRef.current.shouldFire(triggerBinding.requireDoubleTap)) {
+        return;
       }
 
       void handleTriggerCue();
@@ -444,12 +717,14 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isRecordingKey, triggerBinding, handleTriggerCue]);
+  }, [isRecordingKey, docsDrawerOpen, settingsDrawerOpen, triggerBinding, handleTriggerCue]);
 
-  // Optional Bluetooth earbud / remote MediaSession hook
+  // Bluetooth MediaSession shares the exact same DoubleTapGate and drawer pause guard
   useEffect(() => {
     if (!triggerBinding.enableMediaSession || !('mediaSession' in navigator)) return;
     const triggerFromMedia = () => {
+      if (isRecordingKey || docsDrawerOpen || settingsDrawerOpen) return;
+      if (!doubleTapGateRef.current.shouldFire(triggerBinding.requireDoubleTap)) return;
       void handleTriggerCue();
     };
     try {
@@ -464,7 +739,14 @@ export default function App() {
         // ignore
       }
     };
-  }, [triggerBinding.enableMediaSession, handleTriggerCue]);
+  }, [
+    triggerBinding.enableMediaSession,
+    triggerBinding.requireDoubleTap,
+    isRecordingKey,
+    docsDrawerOpen,
+    settingsDrawerOpen,
+    handleTriggerCue,
+  ]);
 
   const activeCue = useMemo(() => {
     if (!activeCueId) return history[0] ?? null;
@@ -476,8 +758,13 @@ export default function App() {
     [prepDocs],
   );
 
+  const openSettingsTab = useCallback((tab: SettingsTab) => {
+    setSettingsTab(tab);
+    setSettingsDrawerOpen(true);
+  }, []);
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${compactMode ? 'is-compact-shell' : ''}`}>
       <TopBar
         isListening={isListening}
         audioLevel={audioLevel}
@@ -492,23 +779,38 @@ export default function App() {
         docCount={enabledDocCount}
         onOpenDocs={() => setDocsDrawerOpen(true)}
         triggerLabel={triggerBinding.label}
-        onOpenSettings={() => setSettingsDrawerOpen(true)}
+        onOpenSettings={openSettingsTab}
         model={settings.model}
         thinkingLevel={settings.thinkingLevel}
-        demoMode={settings.demoMode}
+        demoMode={isDemoMode}
       />
 
       {notice && (
-        <div className={`status-strip ${notice.kind === 'info' ? 'is-info' : ''}`} role="status">
+        <div
+          className={`status-strip ${notice.kind === 'info' ? 'is-info' : ''}`}
+          role="status"
+        >
           <span>{notice.text}</span>
-          <button
-            type="button"
-            className="status-strip-dismiss"
-            onClick={() => setNotice(null)}
-            aria-label="关闭提示"
-          >
-            ✕
-          </button>
+          <div className="status-strip-actions">
+            {notice.showExitDemo && (
+              <button
+                id="btn-exit-demo"
+                type="button"
+                className="status-action-btn"
+                onClick={handleExitDemoMode}
+              >
+                退出演示模式
+              </button>
+            )}
+            <button
+              type="button"
+              className="status-strip-dismiss"
+              onClick={() => setNotice(null)}
+              aria-label="关闭提示"
+            >
+              ✕
+            </button>
+          </div>
         </div>
       )}
 
@@ -523,8 +825,11 @@ export default function App() {
               setSegments([]);
               setInterimText('');
             }}
+            manualDraft={manualDraft}
+            onChangeManualDraft={setManualDraft}
             onAddManualLine={handleAddManualLine}
-            onLoadDemoScenario={handleLoadDemoScenario}
+            onEnterDemoMode={handleEnterDemoMode}
+            isDemoMode={isDemoMode}
             screenFrames={screenFrames}
             isVisionActive={isVisionActive}
             onCaptureSnapshotNow={handleCaptureSnapshotNow}
@@ -533,6 +838,7 @@ export default function App() {
         )}
 
         <TeleprompterStage
+          compactMode={compactMode}
           mode={mode}
           onChangeMode={setMode}
           customFocus={customFocus}
@@ -553,24 +859,29 @@ export default function App() {
         userRole={userRole}
         onChangeUserRole={setUserRole}
         docs={prepDocs}
+        maxPayloadBytes={maxPayloadBytes}
         onAddDoc={(doc) => setPrepDocs((prev) => [doc, ...prev])}
         onToggleDoc={(id) =>
           setPrepDocs((prev) =>
             prev.map((d) => (d.id === id ? { ...d, enabled: !d.enabled } : d)),
           )
         }
-        onRemoveDoc={(id) =>
-          setPrepDocs((prev) => prev.filter((d) => d.id !== id))
-        }
+        onRemoveDoc={(id) => setPrepDocs((prev) => prev.filter((d) => d.id !== id))}
         onError={(msg) => setNotice({ kind: 'error', text: msg })}
       />
 
       <SettingsDrawer
         open={settingsDrawerOpen}
+        activeTab={settingsTab}
+        onChangeTab={setSettingsTab}
         onClose={() => setSettingsDrawerOpen(false)}
-        hasServerApiKey={hasServerApiKey}
+        hasServerGeminiKey={hasServerGeminiKey}
+        hasServerDeepSeekKey={hasServerDeepSeekKey}
+        isDemoMode={isDemoMode}
+        onEnterDemoMode={handleEnterDemoMode}
+        onExitDemoMode={handleExitDemoMode}
         settings={settings}
-        onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+        onUpdateSettings={handleUpdateSettings}
         triggerBinding={triggerBinding}
         onUpdateTriggerBinding={setTriggerBinding}
         isRecordingKey={isRecordingKey}

@@ -4,23 +4,23 @@ import type { PromptMode, RespondRequest } from '../src/shared/types.js';
 const MODE_INSTRUCTIONS: Record<PromptMode, string> = {
   reply: [
     '模式：直接接话（Direct Reply）',
-    '目标：帮用户立刻自然地接住刚才的话或直接回答对方刚刚提出的问题。',
-    '要求：先给 1-2 句最自然、可直接照读的口语开头，再给 2-3 条极简支撑要点。如果会议资料或共享屏幕中有精确数据/结论，务必引用。',
+    '目标：帮用户立刻自然地接住对方刚才的问题或发言。',
+    '要求：给 1 句可直接照读的口语直接回答，再给最多 2 条极简支撑要点。数据不足或未覆盖时，明确说明还需核实什么，绝不把计划/目标说成已取得的结果。',
   ].join('\n'),
   deepen: [
     '模式：深入补充（Data & Depth）',
-    '目标：结合会议资料和屏幕内容，给出有说服力的专业补充、数据佐证或风险预判。',
-    '要求：突出具体数字、方案对比或关键权衡，让用户听起来准备充分、直击要害。',
+    '目标：结合会议资料和屏幕内容，给出有依据的专业补充、数据佐证或边界说明。',
+    '要求：突出具体数字或关键权衡；若缺少支撑依据，如实指出缺口。',
   ].join('\n'),
   question: [
     '模式：巧妙反问（Smart Follow-up）',
-    '目标：当问题信息不全、压力较大或需要引导节奏时，帮用户提出高价值的澄清问题或反问。',
-    '要求：给出 1 句缓冲承接话术 + 2-3 个精准、不冒犯但能掌握主动权的追问。',
+    '目标：当问题信息不全或需要掌握节奏时，帮用户提出精准、礼貌的澄清追问。',
+    '要求：1 句自然缓冲承接 + 最多 2 条关键澄清问题。',
   ].join('\n'),
   recap: [
     '模式：总结对齐（Align & Recap）',
-    '目标：快速梳理刚才讨论的核心共识、分歧点和下一步行动项（Action Items）。',
-    '要求：语言极其精炼，适合用户在会议间隙做阶段性收口发言。',
+    '目标：极简梳理刚才讨论的共识、待确认项与下一步行动。',
+    '要求：语言简短直接，适合会议间隙收口。',
   ].join('\n'),
 };
 
@@ -30,41 +30,39 @@ export function buildSystemInstruction(req: RespondRequest): string {
       ? '无论对话是什么语言，一律使用简洁自然的中文输出提词。'
       : req.replyLanguage === 'en'
         ? 'Always output teleprompter cues in crisp, natural spoken English.'
-        : '跟随最近对话的主要语言输出提词（中文对话用中文，英文对话用英文，中英混杂按自然职场口语）。';
+        : '跟随最近对话的主要语言输出提词（英文对话直接用自然英文回答，中文对话用中文）。';
 
   return [
-    '你是一个极速、克制的“实时会议/对话提词副驾”。用户正在真实对话或开会中，只能用 0.5–1.5 秒扫一眼屏幕立刻开口。',
-    '绝对原则：',
-    '1. 极度精简、口语化、可直接照读。禁止寒暄、禁止废话、禁止“好的，根据您的要求”。',
-    '2. 优先忠实于用户提前导入的【会议资料】与【当前共享屏幕画面】，严禁编造资料中不存在的数字或承诺。',
-    '3. 严格使用以下三段 Markdown 结构输出（如果没有命中资料或屏幕内容，可省略第三段）：',
+    '你是一个极速、克制的“实时会议提词副驾”。用户正在开会，只能用 0.5–1.5 秒扫一眼屏幕立刻开口。',
+    '核心原则：',
+    '1. 极度精简、口语化、可直接照读。禁止寒暄、禁止开场废话。',
+    '2. 严格忠实于【会议资料】与【共享屏幕画面】：严禁编造未出现的数字，严禁把文档中的“计划/目标”说成“已完成的结果”。若资料不足以回答细节，直接说明需要核实什么。',
+    '3. 严格使用以下三段 Markdown 标题输出（即使输出英文也请保留这三个标题，或使用 ### Opening / ### Key Points / ### Sources；若未命中资料或屏幕可省略第三段）：',
     '',
     '### 立刻开口',
-    '> 用 1–2 句自然口语写出最适合现在立刻说出的接话内容。',
+    '> 1 句自然口语，可直接照读说出口。',
     '',
     '### 核心要点',
-    '- **关键词**：极简短句说明（最多 3 条，每条不超过 22 字）',
+    '- **关键词**：极简短句（最多 2–3 条，每条简短易扫读）',
     '',
     '### 资料 / 屏幕依据',
-    '- 标注命中的具体数据、文档要点或屏幕上的关键信息（1–2 条即可）',
+    '- 标注命中的具体数据、文档事实或屏幕内容（1–2 条，无依据则省略）',
     '',
     `语言要求：${langRule}`,
     req.userRole?.trim()
       ? `用户角色与本场目标：${req.userRole.trim()}`
-      : '用户角色：当前会议参与者，需要快速、专业、得体地回应。',
+      : '用户角色：当前会议参与者，需要快速、客观、得体地回应。',
   ].join('\n');
 }
 
 /**
- * Builds multimodal Contents ordered specifically to maximize Gemini 4
- * implicit durable prefix caching:
- *   1. Stable prefix: enabled prep docs (text + native PDF/image/Office parts)
- *   2. Dynamic suffix: recent rolling transcript + latest screen vision frames + trigger instruction
+ * Builds multimodal Contents for Gemini ordered to maximize implicit prefix caching:
+ *   1. Stable prefix: enabled prep docs
+ *   2. Dynamic suffix: active screen frames (if any) + rolling transcript + trigger instruction
  */
 export function buildMultimodalContents(req: RespondRequest): Content[] {
   const contents: Content[] = [];
 
-  // 1. Stable Prefix: Pre-loaded Meeting Materials (placed first for automatic implicit caching)
   const activeDocs = req.prepDocs.filter((d) => d.enabled);
   if (activeDocs.length > 0) {
     const docParts: Part[] = [
@@ -94,17 +92,18 @@ export function buildMultimodalContents(req: RespondRequest): Content[] {
     contents.push({ role: 'user', parts: docParts });
     contents.push({
       role: 'model',
-      parts: [{ text: '已熟记会议资料，等待实时对话与视觉上下文触发提词。' }],
+      parts: [{ text: '已熟记会议资料，等待实时对话上下文。' }],
     });
   }
 
-  // 2. Dynamic Turn: Rolling Transcript + Recent Screen Vision Frames + Mode Trigger
   const liveParts: Part[] = [];
 
   if (req.screenFrames.length > 0) {
-    liveParts.push({
-      text: `=== 实时共享屏幕视觉流（按时间顺序，共 ${req.screenFrames.length} 帧，最后一帧为当前画面） ===`,
-    });
+    const heading =
+      req.screenFrames.length === 1
+        ? '=== 当前正在共享的屏幕画面（1 帧） ==='
+        : `=== 正在共享的屏幕视觉流（按时间顺序共 ${req.screenFrames.length} 帧，最后一帧为最新画面） ===`;
+    liveParts.push({ text: heading });
     for (const frame of req.screenFrames) {
       const timeStr = new Date(frame.timestamp).toLocaleTimeString('zh-CN', {
         hour12: false,
@@ -121,6 +120,43 @@ export function buildMultimodalContents(req: RespondRequest): Content[] {
     }
   }
 
+  liveParts.push({ text: buildLiveTextBlock(req) });
+  contents.push({ role: 'user', parts: liveParts });
+
+  return contents;
+}
+
+/**
+ * Builds text-only prompt messages for text-only engines such as DeepSeek Chat.
+ */
+export function buildTextOnlyUserPrompt(req: RespondRequest): {
+  prompt: string;
+  skippedBinaryCount: number;
+} {
+  const blocks: string[] = [];
+  let skippedBinaryCount = 0;
+
+  const activeDocs = req.prepDocs.filter((d) => d.enabled);
+  if (activeDocs.length > 0) {
+    blocks.push('=== 预先导入的会议资料（权威参考基准） ===');
+    for (const doc of activeDocs) {
+      if (doc.textContent) {
+        blocks.push(`--- 资料文档：${doc.name} ---\n${doc.textContent}`);
+      } else {
+        skippedBinaryCount += 1;
+      }
+    }
+    blocks.push('');
+  }
+
+  blocks.push(buildLiveTextBlock(req));
+  return {
+    prompt: blocks.join('\n'),
+    skippedBinaryCount,
+  };
+}
+
+function buildLiveTextBlock(req: RespondRequest): string {
   const transcriptLines = req.transcript
     .map((seg) => {
       const timeStr = new Date(seg.timestamp).toLocaleTimeString('zh-CN', {
@@ -133,7 +169,7 @@ export function buildMultimodalContents(req: RespondRequest): Content[] {
 
   const promptBlocks = [
     '=== 最近实时听到的对话流（越靠后越接近当前这一秒） ===',
-    transcriptLines || '（尚未捕获语音转写，请结合会议资料与当前共享屏幕给出开场/应对提词）',
+    transcriptLines || '（尚未捕获语音转写，请仅基于已有资料或屏幕给出简短开场建议，不要编造对方问题）',
     '',
     '=== 本次触发指令 ===',
     MODE_INSTRUCTIONS[req.mode],
@@ -143,10 +179,6 @@ export function buildMultimodalContents(req: RespondRequest): Content[] {
     promptBlocks.push(`用户额外侧重：${req.customFocus.trim()}`);
   }
 
-  promptBlocks.push('现在请立刻开始流式输出提词：');
-
-  liveParts.push({ text: promptBlocks.join('\n') });
-  contents.push({ role: 'user', parts: liveParts });
-
-  return contents;
+  promptBlocks.push('请立刻输出提词：');
+  return promptBlocks.join('\n');
 }

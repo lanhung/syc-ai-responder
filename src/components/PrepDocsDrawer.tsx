@@ -1,6 +1,11 @@
 import { FileUp, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { estimateDocsTokenCount, fileToPrepDocument } from '../core/docLoader';
+import {
+  estimateDocEncodedBytes,
+  estimateDocsTokenCount,
+  fileToPrepDocument,
+  formatMiB,
+} from '../core/docLoader';
 import type { PrepDocument } from '../shared/types';
 
 interface PrepDocsDrawerProps {
@@ -9,6 +14,7 @@ interface PrepDocsDrawerProps {
   userRole: string;
   onChangeUserRole: (role: string) => void;
   docs: PrepDocument[];
+  maxPayloadBytes: number;
   onAddDoc: (doc: PrepDocument) => void;
   onToggleDoc: (id: string) => void;
   onRemoveDoc: (id: string) => void;
@@ -21,6 +27,7 @@ export function PrepDocsDrawer({
   userRole,
   onChangeUserRole,
   docs,
+  maxPayloadBytes,
   onAddDoc,
   onToggleDoc,
   onRemoveDoc,
@@ -43,13 +50,29 @@ export function PrepDocsDrawer({
   if (!open) return null;
 
   const estTokens = estimateDocsTokenCount(docs);
+  const enabledEncodedBytes = docs
+    .filter((d) => d.enabled)
+    .reduce((sum, d) => sum + estimateDocEncodedBytes(d), 0);
+  const isOverBudget = enabledEncodedBytes > maxPayloadBytes;
 
   const handleFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    let runningBytes = enabledEncodedBytes;
+
     for (const file of Array.from(files)) {
       try {
         const doc = await fileToPrepDocument(file);
-        onAddDoc(doc);
+        const docBytes = estimateDocEncodedBytes(doc);
+        if (runningBytes + docBytes > maxPayloadBytes) {
+          // Import as disabled so user sees why and can choose which files to enable
+          onAddDoc({ ...doc, enabled: false });
+          onError(
+            `已导入「${doc.name}」，但启用后编码总大小（约 ${formatMiB(runningBytes + docBytes)}）将超过单次请求上限（${formatMiB(maxPayloadBytes)}），已自动设为停用状态。`,
+          );
+        } else {
+          runningBytes += docBytes;
+          onAddDoc(doc);
+        }
       } catch (err) {
         onError(err instanceof Error ? err.message : '导入文件失败');
       }
@@ -82,7 +105,7 @@ export function PrepDocsDrawer({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="drawer-header">
-          <h2 className="drawer-title">会议资料库（会前预载）</h2>
+          <h2 className="drawer-title">会议资料库（仅本次会话生效）</h2>
           <button type="button" className="ghost-btn" onClick={onClose} aria-label="关闭">
             <X size={16} />
           </button>
@@ -91,7 +114,7 @@ export function PrepDocsDrawer({
         <div className="drawer-body">
           <div className="field-group">
             <label htmlFor="input-user-role" className="field-label">
-              <span>我的角色与本场目标</span>
+              <span>本场会议角色与目标</span>
             </label>
             <textarea
               id="input-user-role"
@@ -99,13 +122,13 @@ export function PrepDocsDrawer({
               style={{ minHeight: 72 }}
               value={userRole}
               onChange={(e) => onChangeUserRole(e.target.value)}
-              placeholder="例如：我是技术负责人，本场为 Q2 立项评审，目标是说服管理层先做轻量 Web/PWA 原型并控制 API 成本。"
+              placeholder="例如：我是算法负责人，本场为组会同步，要求严格按实测口径回答，不夸大未测指标。"
             />
           </div>
 
           <div className="field-group">
             <div className="field-label">
-              <span>导入文件（支持 MD / TXT / PDF / DOCX / 图片）</span>
+              <span>导入文件（MD / TXT / PDF / DOCX / 图片）</span>
             </div>
             <div
               className={`dropzone ${dragging ? 'is-dragging' : ''}`}
@@ -126,7 +149,7 @@ export function PrepDocsDrawer({
                 点击选择或拖拽会议文档到这里
               </div>
               <div className="field-help" style={{ marginTop: 4 }}>
-                PDF / 图片 / Office 将直接作为原生多模态附件送入 Gemini 4 Neon
+                单文件上限 12 MiB；所有已勾选文件编码合计建议 ≤ {formatMiB(maxPayloadBytes)}
               </div>
               <input
                 ref={fileInputRef}
@@ -151,14 +174,14 @@ export function PrepDocsDrawer({
               className="text-input"
               value={noteTitle}
               onChange={(e) => setNoteTitle(e.target.value)}
-              placeholder="资料标题（可选，例如：报价单与底线）"
+              placeholder="资料标题（可选，例如：实验指标与边界）"
             />
             <textarea
               id="input-paste-note"
               className="text-area"
               value={noteBody}
               onChange={(e) => setNoteBody(e.target.value)}
-              placeholder="把会议议程、核心数字、FAQ 或你想让 AI 记住的要点贴在这里…"
+              placeholder="把会议议程、核心数字或边界条件贴在这里…"
             />
             <button
               id="btn-add-note"
@@ -175,11 +198,20 @@ export function PrepDocsDrawer({
           <div className="field-group">
             <div className="field-label">
               <span>已载入资料（{docs.length}）</span>
-              <span className="doc-meta">约 {estTokens.toLocaleString()} tokens</span>
+              <span className={`doc-meta ${isOverBudget ? 'is-over-budget' : ''}`}>
+                已启用约 {formatMiB(enabledEncodedBytes)} / {formatMiB(maxPayloadBytes)} ·{' '}
+                {estTokens.toLocaleString()} tok
+              </span>
             </div>
 
+            {isOverBudget && (
+              <div className="cue-inline-badge is-warn">
+                当前勾选的附件编码体积已超过单次传输上限，请先取消勾选部分大文件（停用文件不会上传）。
+              </div>
+            )}
+
             {docs.length === 0 ? (
-              <p className="field-help">暂无资料。提前导入资料后，提词会精准引用你的数据与立场。</p>
+              <p className="field-help">暂无资料。提前导入资料后，提词会严格基于你的数据作答。</p>
             ) : (
               <div className="doc-list">
                 {docs.map((doc) => (
@@ -198,6 +230,7 @@ export function PrepDocsDrawer({
                       <div className="doc-meta">
                         {(doc.sizeBytes / 1024).toFixed(1)} KB ·{' '}
                         {doc.textContent ? '文本' : doc.mimeType}
+                        {!doc.enabled ? ' · 已停用（不上传）' : ''}
                       </div>
                     </div>
                     <button
@@ -214,8 +247,8 @@ export function PrepDocsDrawer({
             )}
 
             <div className="inline-note">
-              <strong>缓存提示：</strong>资料会固定排在 Prompt 前缀最上方。当总资料 ≥ 4,096
-              tokens 时，Gemini 4 Neon 会自动触发<strong>隐式持久前缀缓存</strong>，连续提问显著降本提速。
+              <strong>提示：</strong>停用的资料不会上传到后端。已启用资料会固定排在 Prompt
+              前缀，方便 Gemini 隐式缓存（官方最低门槛 4,096 tokens，实际是否命中以响应统计为准）。
             </div>
           </div>
         </div>

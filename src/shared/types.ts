@@ -1,7 +1,8 @@
-export type GeminiModelId =
-  | 'gemini-4-neon'
+export type ModelId =
+  | 'gemini-3.5-flash-lite'
+  | 'deepseek-chat'
   | 'gemini-4-hydrogen'
-  | 'gemini-3.5-flash-lite';
+  | 'gemini-4-neon';
 
 export type ThinkingLevelOption = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
 
@@ -35,13 +36,12 @@ export interface ScreenFrame {
   base64Jpeg: string;
   width: number;
   height: number;
-  /** Optional label such as "auto-interval" or "on-trigger" */
   reason: 'interval' | 'change' | 'trigger';
 }
 
 export interface RespondRequest {
   apiKey?: string;
-  model: GeminiModelId;
+  model: ModelId;
   thinkingLevel: ThinkingLevelOption;
   mode: PromptMode;
   demoMode?: boolean;
@@ -49,18 +49,31 @@ export interface RespondRequest {
   userRole?: string;
   /** Preferred reply language: auto | zh | en */
   replyLanguage?: 'auto' | 'zh' | 'en';
-  /** Pre-loaded meeting materials (placed first for Gemini 4 implicit prefix caching) */
+  /** Pre-loaded meeting materials (enabled docs only; placed first for implicit prefix caching) */
   prepDocs: PrepDocument[];
   /** Recent rolling conversation transcript */
   transcript: TranscriptSegment[];
   /** Optional custom quick focus instruction */
   customFocus?: string;
-  /** Optional rolling / snapshot screen frames from shared display */
+  /** Optional rolling / snapshot screen frames from active shared display */
   screenFrames: ScreenFrame[];
 }
 
 export type StreamChunkEvent =
-  | { type: 'meta'; model: string; thinkingLevel: string; ttftMs?: number; frameCount: number; docCount: number; isDemo: boolean }
+  | {
+      type: 'meta';
+      model: string;
+      thinkingLevel: string;
+      frameCount: number;
+      docCount: number;
+      isDemo: boolean;
+      note?: string;
+    }
   | { type: 'text'; delta: string }
-  | { type: 'done'; totalMs: number; ttftMs: number | null; usage?: { inputTokens?: number; outputTokens?: number; cachedTokens?: number } }
+  | {
+      type: 'done';
+      totalMs: number;
+      ttftMs: number | null;
+      usage?: { inputTokens?: number; outputTokens?: number; cachedTokens?: number };
+    }
   | { type: 'error'; message: string };

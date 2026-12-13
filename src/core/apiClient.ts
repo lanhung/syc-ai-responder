@@ -1,62 +1,94 @@
-import type { RespondRequest, StreamChunkEvent } from '../shared/types';
+import type { ModelId, RespondRequest, StreamChunkEvent } from '../shared/types';
 
 export interface ParsedCue {
   leadIn: string;
   bullets: string[];
   grounding: string[];
   raw: string;
+  /** True only when parsed sections cover all meaningful content without dropping the opening */
+  isReliableStructured: boolean;
 }
 
+const LEAD_HEADING_RE =
+  /^#{1,4}\s*(立刻开口|直接接话|直接回答|开场|开口|Opening|Direct\s*Reply|Direct\s*Answer|Spoken(\s*Lead-?In)?|Lead-?In|Answer|Reply)(?:\s*$|\s|[:：·(（-])/i;
+const BULLETS_HEADING_RE =
+  /^#{1,4}\s*(核心要点|要点|支撑要点|Key\s*Points|Bullets|Points|Takeaways|Supporting\s*Points)(?:\s*$|\s|[:：·(（-])/i;
+const GROUNDING_HEADING_RE =
+  /^#{1,4}\s*(资料\s*[/／&]\s*屏幕依据|资料依据|屏幕依据|依据|参考|来源|Grounding|Sources?|References?|Evidence|Basis)(?:\s*$|\s|[:：·(（-])/i;
+const ANY_HEADING_RE = /^#{1,4}\s+\S/;
+
 /**
- * Incrementally parses the structured 3-section markdown teleprompter output
- * so the UI can highlight the immediate spoken lead-in while tokens stream in.
+ * Incrementally parses teleprompter markdown while guaranteeing zero dropped text:
+ * - Recognizes common Chinese & English section headings (including Opening / Sources)
+ * - Captures unheaded opening lines into `leadIn`
+ * - Falls back to raw rendering if an unrecognized structure would hide the opening sentence
  */
 export function parseTeleprompterMarkdown(raw: string): ParsedCue {
   const leadInLines: string[] = [];
   const bullets: string[] = [];
   const grounding: string[] = [];
+  let droppedOrUnknownHeading = false;
 
-  type Section = 'none' | 'lead' | 'bullets' | 'grounding';
-  let section: Section = 'none';
+  type Section = 'preamble' | 'lead' | 'bullets' | 'grounding' | 'unknown';
+  let section: Section = 'preamble';
 
   for (const rawLine of raw.split('\n')) {
     const line = rawLine.trim();
     if (!line) continue;
 
-    if (/^#{1,4}\s*(立刻开口|直接接话|直接回答|Lead|Spoken)/i.test(line)) {
+    if (LEAD_HEADING_RE.test(line)) {
       section = 'lead';
       continue;
     }
-    if (/^#{1,4}\s*(核心要点|要点|Key Points|Bullets)/i.test(line)) {
+    if (BULLETS_HEADING_RE.test(line)) {
       section = 'bullets';
       continue;
     }
-    if (/^#{1,4}\s*(资料|屏幕|依据|参考|Grounding|Reference)/i.test(line)) {
+    if (GROUNDING_HEADING_RE.test(line)) {
       section = 'grounding';
       continue;
     }
+    if (ANY_HEADING_RE.test(line)) {
+      // Unrecognized heading: if we haven't found a lead-in yet, treat first unknown section as lead
+      if (leadInLines.length === 0 && bullets.length === 0 && grounding.length === 0) {
+        section = 'lead';
+      } else {
+        section = 'unknown';
+        droppedOrUnknownHeading = true;
+      }
+      continue;
+    }
 
-    if (section === 'lead') {
+    if (section === 'preamble' || section === 'lead') {
       leadInLines.push(line.replace(/^>\s*/, ''));
     } else if (section === 'bullets') {
       bullets.push(line.replace(/^[-*•]\s*/, ''));
     } else if (section === 'grounding') {
       grounding.push(line.replace(/^[-*•]\s*/, ''));
+    } else {
+      droppedOrUnknownHeading = true;
     }
   }
 
+  const leadIn = leadInLines.join(' ').trim();
+  // Only render structured cards if we reliably captured a lead-in AND did not drop any unknown section
+  const isReliableStructured = Boolean(leadIn) && !droppedOrUnknownHeading;
+
   return {
-    leadIn: leadInLines.join(' ').trim(),
+    leadIn,
     bullets,
     grounding,
     raw,
+    isReliableStructured,
   };
 }
 
 export interface ServerHealth {
   ok: boolean;
   hasServerApiKey: boolean;
-  defaultModel: string;
+  hasServerDeepSeekKey?: boolean;
+  defaultModel: ModelId;
+  maxPayloadBytes?: number;
 }
 
 export async function fetchServerHealth(): Promise<ServerHealth | null> {
@@ -67,6 +99,29 @@ export async function fetchServerHealth(): Promise<ServerHealth | null> {
   } catch {
     return null;
   }
+}
+
+async function extractErrorMessage(res: Response): Promise<string> {
+  const contentType = res.headers.get('content-type') || '';
+  const bodyText = await res.text().catch(() => '');
+
+  if (contentType.includes('application/json')) {
+    try {
+      const parsed = JSON.parse(bodyText) as { error?: string; message?: string };
+      if (parsed.error) return parsed.error;
+      if (parsed.message) return parsed.message;
+    } catch {
+      // fall through
+    }
+  }
+
+  if (res.status === 413) {
+    return '本次请求内容超过服务端 25 MiB 上限，请取消勾选部分大文件或减少截屏帧数后重试。';
+  }
+
+  // Strip HTML tags so raw Express/proxy HTML pages never leak into the UI banner
+  const cleaned = bodyText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, 180) : `请求失败 (HTTP ${res.status})`;
 }
 
 export async function streamTeleprompterCue(
@@ -82,14 +137,15 @@ export async function streamTeleprompterCue(
   });
 
   if (!res.ok || !res.body) {
-    const errText = await res.text().catch(() => `HTTP ${res.status}`);
-    onEvent({ type: 'error', message: errText || `请求失败 (${res.status})` });
+    const msg = await extractErrorMessage(res);
+    onEvent({ type: 'error', message: msg });
     return;
   }
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let sawTerminalEvent = false;
 
   while (true) {
     const { done, value } = await reader.read();
@@ -106,10 +162,20 @@ export async function streamTeleprompterCue(
       if (!line) continue;
       try {
         const parsed = JSON.parse(line.slice(6)) as StreamChunkEvent;
+        if (parsed.type === 'done' || parsed.type === 'error') {
+          sawTerminalEvent = true;
+        }
         onEvent(parsed);
       } catch {
         // ignore malformed chunk
       }
     }
+  }
+
+  if (!sawTerminalEvent && !signal.aborted) {
+    onEvent({
+      type: 'error',
+      message: '流式连接提前断开，未收到完整结束信号，请重试。',
+    });
   }
 }

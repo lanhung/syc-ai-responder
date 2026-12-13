@@ -33,6 +33,7 @@ interface SpeechRecognitionInstance {
   continuous: boolean;
   interimResults: boolean;
   lang: string;
+  onstart: (() => void) | null;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
   onend: (() => void) | null;
@@ -41,6 +42,9 @@ interface SpeechRecognitionInstance {
 }
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
+
+const MAX_CONSECUTIVE_ERRORS = 3;
+const RETRY_DELAYS_MS = [450, 900, 1600];
 
 function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   const w = window as unknown as {
@@ -58,6 +62,8 @@ export class SpeechEngine {
   private levelRafId: number | null = null;
   private shouldRun = false;
   private restartTimer: number | null = null;
+  private consecutiveErrors = 0;
+  private lastFatalError: string | null = null;
   private language: SpeechLanguage = 'zh-CN';
   private callbacks: SpeechEngineCallbacks;
 
@@ -81,14 +87,16 @@ export class SpeechEngine {
     if (!Ctor) {
       this.callbacks.onStateChange(
         false,
-        '当前浏览器不支持 Web Speech 实时转写（建议使用桌面 Chrome / Edge），你仍可使用下方手动输入或「模拟会议」测试。',
+        '当前浏览器不支持 Web Speech 麦克风转写（建议使用桌面 Chrome / Edge），可使用下方手动补录框输入对话。',
       );
       return false;
     }
 
     this.shouldRun = true;
+    this.consecutiveErrors = 0;
+    this.lastFatalError = null;
 
-    // Start microphone volume meter via Web Audio API (best-effort)
+    // Best-effort Web Audio level meter
     try {
       this.mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -104,13 +112,13 @@ export class SpeechEngine {
       source.connect(this.analyser);
       this.startLevelLoop();
     } catch {
-      // Even if volume meter fails, speech recognition may still request mic or surface permission error
+      // Recognition itself will surface permission error if mic is blocked
     }
 
     return this.startRecognition(Ctor);
   }
 
-  public stop(): void {
+  public stop(errorMessage?: string): void {
     this.shouldRun = false;
     if (this.restartTimer !== null) {
       window.clearTimeout(this.restartTimer);
@@ -118,6 +126,8 @@ export class SpeechEngine {
     }
     if (this.recognition) {
       try {
+        this.recognition.onstart = null;
+        this.recognition.onerror = null;
         this.recognition.onend = null;
         this.recognition.stop();
       } catch {
@@ -140,7 +150,7 @@ export class SpeechEngine {
     this.analyser = null;
     this.callbacks.onInterimText('');
     this.callbacks.onAudioLevel(0);
-    this.callbacks.onStateChange(false);
+    this.callbacks.onStateChange(false, errorMessage);
   }
 
   private startRecognition(Ctor: SpeechRecognitionCtor): boolean {
@@ -150,7 +160,13 @@ export class SpeechEngine {
       rec.interimResults = true;
       rec.lang = this.language;
 
+      rec.onstart = () => {
+        if (!this.shouldRun) return;
+        this.callbacks.onStateChange(true);
+      };
+
       rec.onresult = (event: SpeechRecognitionEventLike) => {
+        this.consecutiveErrors = 0;
         let interim = '';
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const res = event.results[i];
@@ -166,39 +182,63 @@ export class SpeechEngine {
       };
 
       rec.onerror = (event: SpeechRecognitionErrorEventLike) => {
-        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-          this.stop();
-          this.callbacks.onStateChange(
-            false,
-            '麦克风权限被拒绝，请在浏览器地址栏允许麦克风访问。',
-          );
+        const code = event.error;
+
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          this.lastFatalError = '麦克风或浏览器语音服务权限被拒绝，请允许权限后重试，或直接使用下方手动补录。';
+          this.stop(this.lastFatalError);
           return;
         }
-        // 'no-speech' and 'network' are transient; onend will smoothly reconnect
+
+        if (code === 'audio-capture') {
+          this.lastFatalError = '未检测到可用麦克风设备，请检查输入源或直接使用下方手动补录。';
+          this.stop(this.lastFatalError);
+          return;
+        }
+
+        if (code === 'no-speech') {
+          // Normal silence timeout; let onend reconnect quietly
+          return;
+        }
+
+        // Network or unknown service errors: count consecutive failures and stop retrying after threshold
+        this.consecutiveErrors += 1;
+        if (this.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+          this.lastFatalError =
+            code === 'network'
+              ? '浏览器语音识别服务连接持续失败（network），已自动停止重试。请检查网络，或直接用下方手动补录框输入对方问题。'
+              : `语音识别连续异常（${code}），已停止自动重试。可改用下方手动补录。`;
+          this.stop(this.lastFatalError);
+        } else {
+          // Immediately reflect disconnected state while backing off
+          this.callbacks.onStateChange(false);
+        }
       };
 
       rec.onend = () => {
         this.callbacks.onInterimText('');
-        if (this.shouldRun) {
-          this.restartTimer = window.setTimeout(() => {
-            if (this.shouldRun) {
-              const NextCtor = getSpeechRecognitionCtor();
-              if (NextCtor) this.startRecognition(NextCtor);
-            }
-          }, 220);
-        }
+        if (!this.shouldRun) return;
+
+        const delayMs =
+          this.consecutiveErrors > 0
+            ? RETRY_DELAYS_MS[Math.min(this.consecutiveErrors - 1, RETRY_DELAYS_MS.length - 1)]
+            : 300;
+
+        this.restartTimer = window.setTimeout(() => {
+          this.restartTimer = null;
+          if (!this.shouldRun) return;
+          const NextCtor = getSpeechRecognitionCtor();
+          if (NextCtor) {
+            this.startRecognition(NextCtor);
+          }
+        }, delayMs);
       };
 
       this.recognition = rec;
       rec.start();
-      this.callbacks.onStateChange(true);
       return true;
     } catch (err) {
-      this.stop();
-      this.callbacks.onStateChange(
-        false,
-        err instanceof Error ? err.message : '无法启动语音识别引擎',
-      );
+      this.stop(err instanceof Error ? err.message : '无法启动麦克风语音转写');
       return false;
     }
   }
