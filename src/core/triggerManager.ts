@@ -157,13 +157,3 @@ export class DoubleTapGate {
     this.lastTapAt = 0;
   }
 }
-
-/**
- * Future extension point for Phase 2 (Auto-Question Detection) & Phase 3 (Web Bluetooth custom ring/button).
- */
-export interface TriggerSourceAdapter {
-  id: string;
-  label: string;
-  connect(): Promise<void>;
-  disconnect(): void;
-}

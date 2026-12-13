@@ -1,10 +1,6 @@
-export type ModelId =
-  | 'gemini-3.5-flash-lite'
-  | 'deepseek-chat'
-  | 'gemini-4-hydrogen'
-  | 'gemini-4-neon';
+import type { ModelId, ThinkingLevelOption } from './models.js';
 
-export type ThinkingLevelOption = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
+export type { ModelId, ModelProvider, ModelSpec, ThinkingLevelOption } from './models.js';
 
 export type PromptMode = 'reply' | 'deepen' | 'question' | 'recap';
 
@@ -49,13 +45,13 @@ export interface RespondRequest {
   userRole?: string;
   /** Preferred reply language: auto | zh | en */
   replyLanguage?: 'auto' | 'zh' | 'en';
-  /** Pre-loaded meeting materials (enabled docs only; placed first for implicit prefix caching) */
+  /** Pre-loaded meeting materials (already filtered by client to enabled & compatible docs) */
   prepDocs: PrepDocument[];
   /** Recent rolling conversation transcript */
   transcript: TranscriptSegment[];
   /** Optional custom quick focus instruction */
   customFocus?: string;
-  /** Optional rolling / snapshot screen frames from active shared display */
+  /** Optional active screen frames (only sent for multimodal models while sharing is live) */
   screenFrames: ScreenFrame[];
 }
 
@@ -74,6 +70,8 @@ export type StreamChunkEvent =
       type: 'done';
       totalMs: number;
       ttftMs: number | null;
+      truncated?: boolean;
+      finishReason?: string;
       usage?: { inputTokens?: number; outputTokens?: number; cachedTokens?: number };
     }
   | { type: 'error'; message: string };

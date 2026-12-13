@@ -1,8 +1,16 @@
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { getModelSpec, normalizeModelId } from '../src/shared/models.js';
 import type { RespondRequest, StreamChunkEvent } from '../src/shared/types.js';
-import { streamDeepSeekResponse } from './deepseekService.js';
-import { streamDemoResponse, streamGeminiResponse } from './geminiService.js';
+import {
+  streamDeepSeekResponse,
+  warmupDeepSeekConnection,
+} from './deepseekService.js';
+import {
+  streamDemoResponse,
+  streamGeminiResponse,
+  warmupGeminiConnection,
+} from './geminiService.js';
 
 dotenv.config();
 
@@ -12,14 +20,12 @@ const MAX_PAYLOAD_BYTES = MAX_JSON_MB * 1024 * 1024;
 export function createApp() {
   const app = express();
 
-  // Same-origin proxy via Vite dev/preview; no wide-open CORS headers needed for local personal use.
   app.use(express.json({ limit: `${MAX_JSON_MB}mb` }));
 
   app.get('/api/health', (_req, res) => {
-    const defaultModel =
-      process.env.DEFAULT_MODEL ||
-      process.env.DEFAULT_GEMINI_MODEL ||
-      'gemini-3.5-flash-lite';
+    const defaultModel = normalizeModelId(
+      process.env.DEFAULT_MODEL || process.env.DEFAULT_GEMINI_MODEL,
+    );
     res.json({
       ok: true,
       hasServerApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
@@ -29,13 +35,42 @@ export function createApp() {
     });
   });
 
-  app.post('/api/respond', async (req, res) => {
-    const payload = req.body as RespondRequest;
+  app.post('/api/warmup', async (req, res) => {
+    const body = (req.body || {}) as { model?: string; apiKey?: string };
+    const model = normalizeModelId(body.model);
+    const spec = getModelSpec(model);
 
-    if (!payload || !payload.model || !payload.mode) {
+    if (spec.provider === 'deepseek') {
+      const apiKey = body.apiKey?.trim() || process.env.DEEPSEEK_API_KEY?.trim();
+      if (!apiKey) {
+        res.status(400).json({ ok: false, error: '未配置 DeepSeek API Key' });
+        return;
+      }
+      const result = await warmupDeepSeekConnection(apiKey);
+      res.status(result.ok ? 200 : 502).json(result);
+      return;
+    }
+
+    const apiKey = body.apiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) {
+      res.status(400).json({ ok: false, error: '未配置 Gemini API Key' });
+      return;
+    }
+    const result = await warmupGeminiConnection(model, apiKey);
+    res.status(result.ok ? 200 : 502).json(result);
+  });
+
+  app.post('/api/respond', async (req, res) => {
+    const rawPayload = req.body as RespondRequest;
+
+    if (!rawPayload || !rawPayload.model || !rawPayload.mode) {
       res.status(400).json({ error: '请求参数不完整，缺少 model 或 mode。' });
       return;
     }
+
+    const normalizedModel = normalizeModelId(rawPayload.model);
+    const payload: RespondRequest = { ...rawPayload, model: normalizedModel };
+    const spec = getModelSpec(normalizedModel);
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -58,7 +93,7 @@ export function createApp() {
     try {
       if (payload.demoMode) {
         await streamDemoResponse(payload, emit, abortController.signal);
-      } else if (payload.model === 'deepseek-chat') {
+      } else if (spec.provider === 'deepseek') {
         await streamDeepSeekResponse(
           payload,
           process.env.DEEPSEEK_API_KEY,
@@ -85,7 +120,6 @@ export function createApp() {
     }
   });
 
-  // Return clean JSON errors for 413 Payload Too Large or malformed JSON instead of raw HTML
   app.use(
     (
       err: { status?: number; type?: string; message?: string },

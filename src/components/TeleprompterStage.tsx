@@ -1,29 +1,8 @@
 import { Check, ChevronDown, ChevronUp, Copy, Minus, Plus, Square, Zap } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { parseTeleprompterMarkdown } from '../core/apiClient';
+import type { CueRecord } from '../core/cueReducer';
 import type { PromptMode } from '../shared/types';
-
-export type CueStatus = 'streaming' | 'done' | 'aborted' | 'error' | 'empty';
-
-export interface CueRecord {
-  id: string;
-  createdAt: number;
-  mode: PromptMode;
-  status: CueStatus;
-  text: string;
-  errorMessage?: string;
-  note?: string;
-  model: string;
-  thinkingLevel: string;
-  /** End-to-end browser-measured TTFT starting from button/key press */
-  ttftMs: number | null;
-  /** End-to-end browser-measured total duration starting from button/key press */
-  totalMs: number | null;
-  frameCount: number;
-  docCount: number;
-  isDemo: boolean;
-  usage?: { inputTokens?: number; outputTokens?: number; cachedTokens?: number };
-}
 
 interface TeleprompterStageProps {
   compactMode: boolean;
@@ -82,19 +61,19 @@ export function TeleprompterStage({
   const [copied, setCopied] = useState(false);
   const [showCompactGrounding, setShowCompactGrounding] = useState(false);
 
-  const activeText = activeCue?.text ?? '';
+  const trimmedText = activeCue?.text.trim() ?? '';
   const parsed = useMemo(
-    () => (activeText ? parseTeleprompterMarkdown(activeText) : null),
-    [activeText],
+    () => (trimmedText ? parseTeleprompterMarkdown(trimmedText) : null),
+    [trimmedText],
   );
 
   const isActiveStreaming = activeCue?.status === 'streaming';
   const effectiveFontSize = compactMode ? Math.min(fontSize, 17) : fontSize;
 
   const handleCopy = async () => {
-    if (!activeCue?.text) return;
+    if (!trimmedText) return;
     try {
-      await navigator.clipboard.writeText(activeCue.text);
+      await navigator.clipboard.writeText(trimmedText);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
@@ -193,7 +172,7 @@ export function TeleprompterStage({
             >
               <Plus size={13} />
             </button>
-            {activeCue?.text && (
+            {trimmedText && (
               <button
                 type="button"
                 className="ghost-btn"
@@ -217,7 +196,6 @@ export function TeleprompterStage({
             </p>
             <div className="cue-shortcuts-hint">
               <span className="hint-chip">触发键：{triggerLabel}</span>
-              <span className="hint-chip">默认极速首字 ~0.4s</span>
               <span className="hint-chip">仅页面获焦时响应普通快捷键</span>
             </div>
           </div>
@@ -228,31 +206,41 @@ export function TeleprompterStage({
             )}
 
             {activeCue.status === 'aborted' && (
-              <div className="cue-inline-badge is-warn">已停止生成（以下内容未完整）</div>
+              <div className="cue-inline-badge is-warn">
+                {activeCue.errorMessage
+                  ? `生成中断（未完整）：${activeCue.errorMessage}`
+                  : '已停止生成（以下内容未完整）'}
+              </div>
             )}
 
-            {activeCue.status === 'error' && !activeCue.text && (
+            {activeCue.status === 'done' && activeCue.truncated && (
+              <div className="cue-inline-badge is-warn">
+                已达到单次输出长度上限，末尾内容可能未完整。
+              </div>
+            )}
+
+            {activeCue.status === 'error' && !trimmedText && (
               <div className="cue-state-card is-error">
                 <div className="cue-section-label">本次提词失败</div>
                 <div>{activeCue.errorMessage || '请求失败，请检查模型配置或网络后重试。'}</div>
               </div>
             )}
 
-            {activeCue.status === 'empty' && !activeCue.text && (
+            {activeCue.status === 'empty' && !trimmedText && (
               <div className="cue-state-card">
                 <div className="cue-section-label">未收到有效回复</div>
                 <div>模型返回了空内容，请补充一句对话或再次触发提词。</div>
               </div>
             )}
 
-            {activeCue.status === 'streaming' && !activeCue.text && (
+            {activeCue.status === 'streaming' && !trimmedText && (
               <div className="cue-raw-fallback">
                 正在结合会议资料与实时上下文生成提词…
                 <span className="streaming-caret" />
               </div>
             )}
 
-            {activeCue.text && parsed && parsed.isReliableStructured ? (
+            {trimmedText && parsed && parsed.isReliableStructured ? (
               <>
                 {parsed.leadIn && (
                   <section>
@@ -339,9 +327,9 @@ export function TeleprompterStage({
                   </section>
                 )}
               </>
-            ) : activeCue.text ? (
+            ) : trimmedText ? (
               <div className="cue-raw-fallback">
-                {renderInlineFormatting(activeCue.text)}
+                {renderInlineFormatting(trimmedText)}
                 {isActiveStreaming && <span className="streaming-caret" />}
               </div>
             ) : null}
@@ -372,7 +360,7 @@ export function TeleprompterStage({
                 ) : null}
               </>
             ) : (
-              <span>就绪 · 首字耗时从按下提词键起全程计时</span>
+              <span>就绪 · 耗时从按下提词键起全程计时</span>
             )}
           </div>
 

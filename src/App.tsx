@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { LiveStreamPanel } from './components/LiveStreamPanel';
 import { PrepDocsDrawer } from './components/PrepDocsDrawer';
 import {
@@ -6,18 +6,26 @@ import {
   type AppSettings,
   type SettingsTab,
 } from './components/SettingsDrawer';
-import { TeleprompterStage, type CueRecord } from './components/TeleprompterStage';
+import { TeleprompterStage } from './components/TeleprompterStage';
 import { TopBar } from './components/TopBar';
-import { fetchServerHealth, streamTeleprompterCue } from './core/apiClient';
+import {
+  fetchServerHealth,
+  serializeAndMeasureRequest,
+  streamTeleprompterCueJson,
+} from './core/apiClient';
+import { cueReducer, INITIAL_CUE_STATE } from './core/cueReducer';
 import {
   createSampleSegments,
-  estimateRequestPayloadBytes,
   formatMiB,
   MAX_REQUEST_PAYLOAD_BYTES,
   SAMPLE_PREP_DOC,
 } from './core/docLoader';
 import { dedupeScreenFrames, ScreenVisionEngine } from './core/screenVision';
-import { SpeechEngine, type SpeechLanguage } from './core/speechEngine';
+import {
+  SpeechEngine,
+  type SpeechLanguage,
+  type SpeechStatus,
+} from './core/speechEngine';
 import {
   DEFAULT_TRIGGER_BINDING,
   DoubleTapGate,
@@ -25,10 +33,17 @@ import {
   matchesBinding,
   type TriggerBinding,
 } from './core/triggerManager';
+import {
+  DEFAULT_MODEL_ID,
+  getModelSpec,
+  normalizeModelId,
+  normalizeThinkingLevel,
+} from './shared/models';
 import type {
   ModelId,
   PrepDocument,
   PromptMode,
+  RespondRequest,
   ScreenFrame,
   TranscriptSegment,
 } from './shared/types';
@@ -37,24 +52,26 @@ const STORAGE_KEYS = {
   prefs: 'cueflow.prefs.v2',
   trigger: 'cueflow.trigger.v1',
   savedKeys: 'cueflow.keys.v1',
+  legacySettings: 'cueflow.settings.v1',
+  legacyRole: 'cueflow.role.v1',
 };
 
-const MAX_RETAIN_MS = 15 * 60 * 1000; // Keep at most 15 minutes in memory
+const MAX_RETAIN_MS = 15 * 60 * 1000;
 const MAX_RETAIN_ITEMS = 200;
 
 const DEFAULT_SETTINGS: AppSettings = {
   geminiApiKey: '',
   deepseekApiKey: '',
   rememberKeysLocally: false,
-  model: 'gemini-3.5-flash-lite',
-  thinkingLevel: 'MINIMAL',
+  model: DEFAULT_MODEL_ID,
+  thinkingLevel: getModelSpec(DEFAULT_MODEL_ID).defaultThinkingLevel,
   replyLanguage: 'auto',
   visionIntervalMs: 5000,
   visionMaxFrames: 1,
 };
 
 interface PersistedPrefs {
-  model?: ModelId;
+  model?: string;
   thinkingLevel?: AppSettings['thinkingLevel'];
   replyLanguage?: AppSettings['replyLanguage'];
   visionIntervalMs?: number;
@@ -65,11 +82,17 @@ interface PersistedPrefs {
 
 function loadInitialSettings(): { settings: AppSettings; userCustomizedModel: boolean } {
   try {
+    // One-time cleanup of legacy v1 keys that previously persisted plaintext API key & demo role
+    localStorage.removeItem(STORAGE_KEYS.legacySettings);
+    localStorage.removeItem(STORAGE_KEYS.legacyRole);
+
     const rawPrefs = localStorage.getItem(STORAGE_KEYS.prefs);
     const prefs: PersistedPrefs = rawPrefs ? JSON.parse(rawPrefs) : {};
+    const normalizedModel = normalizeModelId(prefs.model);
+    const normalizedThinking = normalizeThinkingLevel(normalizedModel, prefs.thinkingLevel);
+
     let geminiApiKey = '';
     let deepseekApiKey = '';
-
     if (prefs.rememberKeysLocally) {
       const rawKeys = localStorage.getItem(STORAGE_KEYS.savedKeys);
       if (rawKeys) {
@@ -85,8 +108,8 @@ function loadInitialSettings(): { settings: AppSettings; userCustomizedModel: bo
     return {
       settings: {
         ...DEFAULT_SETTINGS,
-        model: prefs.model || DEFAULT_SETTINGS.model,
-        thinkingLevel: prefs.thinkingLevel || DEFAULT_SETTINGS.thinkingLevel,
+        model: normalizedModel,
+        thinkingLevel: normalizedThinking,
         replyLanguage: prefs.replyLanguage || DEFAULT_SETTINGS.replyLanguage,
         visionIntervalMs:
           typeof prefs.visionIntervalMs === 'number'
@@ -127,6 +150,8 @@ interface RealSessionBackup {
   userRole: string;
   prepDocs: PrepDocument[];
   segments: TranscriptSegment[];
+  manualDraft: string;
+  customFocus: string;
 }
 
 export default function App() {
@@ -140,12 +165,11 @@ export default function App() {
   useEffect(() => {
     userCustomizedModelRef.current = userCustomizedModel;
   }, [userCustomizedModel]);
-  const [triggerBinding, setTriggerBinding] = useState<TriggerBinding>(loadTriggerBinding);
 
-  // Per-session meeting role (never polluted across meetings by demo mode)
+  const [triggerBinding, setTriggerBinding] = useState<TriggerBinding>(loadTriggerBinding);
   const [userRole, setUserRole] = useState<string>('');
 
-  // Ephemeral demo state — NEVER persisted to localStorage
+  // Ephemeral demo state — completely isolated from real meeting fields & never persisted
   const [isDemoMode, setIsDemoMode] = useState(false);
   const realSessionBackupRef = useRef<RealSessionBackup | null>(null);
 
@@ -159,10 +183,9 @@ export default function App() {
     showExitDemo?: boolean;
   } | null>(null);
 
-  // Audio & Speech state
-  const [isListening, setIsListening] = useState(false);
+  // Audio & Speech state (single recognition path, race-safe status)
+  const [speechStatus, setSpeechStatus] = useState<SpeechStatus>('idle');
   const [speechLang, setSpeechLang] = useState<SpeechLanguage>('zh-CN');
-  const [audioLevel, setAudioLevel] = useState(0);
   const [interimText, setInterimText] = useState('');
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const [manualDraft, setManualDraft] = useState('');
@@ -180,12 +203,10 @@ export default function App() {
   const [isRecordingKey, setIsRecordingKey] = useState(false);
   const [compactMode, setCompactMode] = useState(false);
 
-  // Teleprompter Stage state
+  // Teleprompter Stage state managed by single pure reducer
   const [mode, setMode] = useState<PromptMode>('reply');
   const [customFocus, setCustomFocus] = useState('');
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [history, setHistory] = useState<CueRecord[]>([]);
-  const [activeCueId, setActiveCueId] = useState<string | null>(null);
+  const [cueState, dispatchCue] = useReducer(cueReducer, INITIAL_CUE_STATE);
 
   // Engine refs
   const speechEngineRef = useRef<SpeechEngine | null>(null);
@@ -193,7 +214,6 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const doubleTapGateRef = useRef(new DoubleTapGate(450));
 
-  // Persist non-secret preferences; only persist keys when user explicitly opts in
   useEffect(() => {
     try {
       const prefs: PersistedPrefs = {
@@ -231,7 +251,6 @@ export default function App() {
     }
   }, [triggerBinding]);
 
-  // Check backend health & sync server default model if user hasn't customized one
   useEffect(() => {
     void fetchServerHealth().then((health) => {
       if (!health) {
@@ -244,21 +263,21 @@ export default function App() {
       setHasServerGeminiKey(health.hasServerApiKey);
       setHasServerDeepSeekKey(Boolean(health.hasServerDeepSeekKey));
       if (health.maxPayloadBytes) {
-        setMaxPayloadBytes(Math.min(MAX_REQUEST_PAYLOAD_BYTES, health.maxPayloadBytes - 2 * 1024 * 1024));
+        setMaxPayloadBytes(
+          Math.min(MAX_REQUEST_PAYLOAD_BYTES, health.maxPayloadBytes - 2 * 1024 * 1024),
+        );
       }
       if (!userCustomizedModelRef.current && health.defaultModel) {
-        const defaultThinking =
-          health.defaultModel === 'gemini-3.5-flash-lite' ? 'MINIMAL' : 'LOW';
+        const nextModel: ModelId = normalizeModelId(health.defaultModel);
         setSettings((prev) => ({
           ...prev,
-          model: health.defaultModel,
-          thinkingLevel: defaultThinking,
+          model: nextModel,
+          thinkingLevel: normalizeThinkingLevel(nextModel, undefined),
         }));
       }
     });
   }, []);
 
-  // Initialize SpeechEngine
   useEffect(() => {
     const engine = new SpeechEngine({
       onFinalSegment: (text) => {
@@ -275,9 +294,8 @@ export default function App() {
         );
       },
       onInterimText: setInterimText,
-      onAudioLevel: setAudioLevel,
-      onStateChange: (listening, err) => {
-        setIsListening(listening);
+      onStateChange: (status, err) => {
+        setSpeechStatus(status);
         if (err) {
           setNotice({ kind: 'error', text: err });
         }
@@ -289,7 +307,6 @@ export default function App() {
     };
   }, []);
 
-  // Initialize ScreenVisionEngine — ALWAYS clear cached frames on stop!
   useEffect(() => {
     const vision = new ScreenVisionEngine(
       {
@@ -299,7 +316,6 @@ export default function App() {
         onStateChange: (active, err) => {
           setIsVisionActive(active);
           if (!active) {
-            // Guarantees stopped sharing (manual or browser bar) never leaks old screenshots
             setScreenFrames([]);
           }
           if (err) {
@@ -320,17 +336,26 @@ export default function App() {
     visionEngineRef.current?.updateOptions({ intervalMs: settings.visionIntervalMs });
   }, [settings.visionIntervalMs]);
 
-  const handleToggleListen = useCallback(async () => {
+  const cancelInFlightRequest = useCallback(() => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    dispatchCue({ type: 'ABORT' });
+  }, []);
+
+  const handleToggleListen = useCallback(() => {
     const engine = speechEngineRef.current;
     if (!engine) return;
-    if (isListening) {
+    // If already starting or listening, stop cleanly (prevents double-start races)
+    if (engine.getStatus() !== 'idle') {
       engine.stop();
-    } else {
-      setNotice(null);
-      engine.setLanguage(speechLang);
-      await engine.start();
+      return;
     }
-  }, [isListening, speechLang]);
+    setNotice(null);
+    engine.setLanguage(speechLang);
+    engine.start();
+  }, [speechLang]);
 
   const handleChangeSpeechLang = useCallback((lang: SpeechLanguage) => {
     setSpeechLang(lang);
@@ -345,7 +370,7 @@ export default function App() {
       setScreenFrames([]);
     } else {
       setNotice(null);
-      setScreenFrames([]); // Fresh share never inherits previous frames
+      setScreenFrames([]);
       await vision.start();
     }
   }, [isVisionActive]);
@@ -368,42 +393,52 @@ export default function App() {
     );
   }, []);
 
-  // Isolated Demo Mode: snapshots real session on enter, restores cleanly on exit
+  // Strict Demo Isolation: cancels active stream & isolates draft, focus, role, docs, segments
   const handleEnterDemoMode = useCallback(() => {
+    cancelInFlightRequest();
     if (!isDemoMode) {
       realSessionBackupRef.current = {
         userRole,
         prepDocs,
         segments,
+        manualDraft,
+        customFocus,
       };
     }
     setIsDemoMode(true);
     setSegments(createSampleSegments());
     setPrepDocs([SAMPLE_PREP_DOC]);
     setUserRole('演示体验角色（退出演示后自动恢复原有设置）');
+    setManualDraft('');
+    setCustomFocus('');
     setNotice({
       kind: 'info',
-      text: '已进入「排版演示模式」（不消耗真实 API Key，不会混入正式会议资料）。点击「立即提词」即可预览排版。',
+      text: '已进入「排版演示模式」（不带真实密钥与截屏，不会混入正式会议资料）。',
       showExitDemo: true,
     });
-  }, [isDemoMode, userRole, prepDocs, segments]);
+  }, [cancelInFlightRequest, isDemoMode, userRole, prepDocs, segments, manualDraft, customFocus]);
 
   const handleExitDemoMode = useCallback(() => {
+    cancelInFlightRequest();
     const backup = realSessionBackupRef.current;
     setIsDemoMode(false);
     if (backup) {
       setUserRole(backup.userRole);
       setPrepDocs(backup.prepDocs);
       setSegments(backup.segments);
+      setManualDraft(backup.manualDraft);
+      setCustomFocus(backup.customFocus);
       realSessionBackupRef.current = null;
     } else {
       setUserRole('');
       setPrepDocs((prev) => prev.filter((d) => d.id !== SAMPLE_PREP_DOC.id));
       setSegments((prev) => prev.filter((s) => s.source !== 'demo'));
+      setManualDraft('');
+      setCustomFocus('');
     }
-    setHistory((prev) => prev.filter((c) => !c.isDemo));
+    dispatchCue({ type: 'CLEAR_DEMO' });
     setNotice(null);
-  }, []);
+  }, [cancelInFlightRequest]);
 
   const handleUpdateSettings = useCallback(
     (patch: Partial<AppSettings>) => {
@@ -411,7 +446,6 @@ export default function App() {
         setUserCustomizedModel(true);
       }
       setSettings((prev) => ({ ...prev, ...patch }));
-      // Auto-exit demo mode as soon as user enters a real API key
       if (
         isDemoMode &&
         ((patch.geminiApiKey && patch.geminiApiKey.trim().length > 8) ||
@@ -423,42 +457,17 @@ export default function App() {
     [isDemoMode, handleExitDemoMode],
   );
 
-  const handleStopStreaming = useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setIsStreaming(false);
-
-    // Finalize or drop empty aborted placeholder so UI never hangs on "思考中..."
-    setHistory((prev) => {
-      const next: CueRecord[] = [];
-      for (const item of prev) {
-        if (item.status === 'streaming') {
-          if (item.text.trim()) {
-            next.push({ ...item, status: 'aborted' });
-          }
-          // Empty canceled placeholder is removed cleanly
-        } else {
-          next.push(item);
-        }
-      }
-      return next;
-    });
-  }, []);
-
   const handleTriggerCue = useCallback(async () => {
-    // End-to-end browser-side timer starts immediately on press (before screen snapshot or fetch)
     const pressStartedAt = performance.now();
 
-    // Cancel any previous in-flight stream and clean up empty placeholder
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
     }
-
     const controller = new AbortController();
     abortRef.current = controller;
 
-    // If user typed a question in the manual box without hitting Enter yet, commit it once
+    // Commit any uncommitted manual draft once into the active stream
     let workingSegments = segments;
     const pendingDraft = manualDraft.trim();
     if (pendingDraft) {
@@ -473,10 +482,9 @@ export default function App() {
       setManualDraft('');
     }
 
-    // Filter recent rolling transcript window + live interim text
     const cutoff = Date.now() - windowMinutes * 60 * 1000;
     const recentSegments = workingSegments.filter((s) => s.timestamp >= cutoff);
-    if (interimText.trim()) {
+    if (!isDemoMode && interimText.trim()) {
       recentSegments.push({
         id: 'interim-live',
         text: interimText.trim(),
@@ -486,210 +494,178 @@ export default function App() {
       });
     }
 
-    // Strictly include screen frames ONLY while sharing is actively live, and deduplicate
-    let framesToSend: ScreenFrame[] = [];
-    if (visionEngineRef.current?.isActive()) {
-      const fresh = visionEngineRef.current.captureFrame('trigger', true);
-      const combined = fresh ? [...screenFrames, fresh] : [...screenFrames];
-      framesToSend = dedupeScreenFrames(combined, settings.visionMaxFrames);
+    const spec = getModelSpec(settings.model);
+    let requestPayload: RespondRequest;
+    let localNote: string | undefined;
+
+    if (isDemoMode) {
+      // Strictly demo-only payload: NEVER attach real API keys, real screen frames, or non-demo metadata
+      const demoDocs = prepDocs.filter((d) => d.enabled);
+      requestPayload = {
+        model: settings.model,
+        thinkingLevel: settings.thinkingLevel,
+        mode,
+        demoMode: true,
+        replyLanguage: settings.replyLanguage,
+        prepDocs: demoDocs,
+        transcript: recentSegments,
+        screenFrames: [],
+      };
+    } else {
+      const enabledDocs = prepDocs.filter((d) => d.enabled);
+      let docsToSend = enabledDocs;
+      let framesToSend: ScreenFrame[] = [];
+
+      if (spec.supportsMultimodal) {
+        if (visionEngineRef.current?.isActive()) {
+          const fresh = visionEngineRef.current.captureFrame('trigger', true);
+          const combined = fresh ? [...screenFrames, fresh] : [...screenFrames];
+          framesToSend = dedupeScreenFrames(combined, settings.visionMaxFrames);
+        }
+      } else {
+        // Pure-text model: filter binary docs & skip screen capture directly in the browser
+        const skippedParts: string[] = [];
+        docsToSend = enabledDocs.filter((d) => Boolean(d.textContent));
+        const skippedBinary = enabledDocs.length - docsToSend.length;
+        if (visionEngineRef.current?.isActive()) {
+          skippedParts.push('共享屏幕画面');
+        }
+        if (skippedBinary > 0) {
+          skippedParts.push(`${skippedBinary} 份非文本附件`);
+        }
+        if (skippedParts.length > 0) {
+          localNote = `${spec.shortLabel} 当前仅发送纯文本，浏览器端已自动跳过 ${skippedParts.join('、')}（需看图/PDF 请切换 Gemini）。`;
+        }
+      }
+
+      const activeApiKey =
+        spec.provider === 'deepseek'
+          ? settings.deepseekApiKey.trim() || undefined
+          : settings.geminiApiKey.trim() || undefined;
+
+      requestPayload = {
+        apiKey: activeApiKey,
+        model: settings.model,
+        thinkingLevel: settings.thinkingLevel,
+        mode,
+        demoMode: false,
+        userRole,
+        replyLanguage: settings.replyLanguage,
+        prepDocs: docsToSend,
+        transcript: recentSegments,
+        customFocus: customFocus.trim() || undefined,
+        screenFrames: framesToSend,
+      };
     }
 
-    // Filter out disabled docs BEFORE encoding / sending to backend
-    const enabledDocs = prepDocs.filter((d) => d.enabled);
-
-    // Pre-submit encoded payload size guard (avoids hitting 413 HTML errors)
-    const estBytes = estimateRequestPayloadBytes(enabledDocs, recentSegments, framesToSend);
-    if (estBytes > maxPayloadBytes) {
+    // Single-pass JSON serialization + exact UTF-8 byte check (catches dense newline escaping accurately)
+    const { bodyJson, byteLength } = serializeAndMeasureRequest(requestPayload);
+    if (byteLength > maxPayloadBytes) {
       abortRef.current = null;
       setNotice({
         kind: 'error',
-        text: `本次请求总大小约 ${formatMiB(estBytes)}，超过传输上限（${formatMiB(maxPayloadBytes)}）。请在「会议资料」中取消勾选部分大文件或减少截屏帧数后重试。`,
+        text: `本次请求序列化后为 ${formatMiB(byteLength)}，超过传输上限（${formatMiB(maxPayloadBytes)}）。请在「会议资料」中取消勾选部分大文件或减少截屏帧数后重试。`,
       });
       return;
     }
 
     setNotice((prev) => (prev?.showExitDemo ? prev : null));
-    setIsStreaming(true);
 
     const cueId = `cue-${Date.now()}`;
-    const placeholder: CueRecord = {
-      id: cueId,
-      createdAt: Date.now(),
-      mode,
-      status: 'streaming',
-      text: '',
-      model: isDemoMode ? `${settings.model} (演示排版)` : settings.model,
-      thinkingLevel: settings.model === 'deepseek-chat' ? 'OFF' : settings.thinkingLevel,
-      ttftMs: null,
-      totalMs: null,
-      frameCount: framesToSend.length,
-      docCount: enabledDocs.length,
-      isDemo: isDemoMode,
-    };
-
-    // Clean any stale empty streaming item before prepending the new one
-    setHistory((prev) => [
-      placeholder,
-      ...prev.filter((item) => !(item.status === 'streaming' && !item.text.trim())),
-    ].slice(0, 20));
-    setActiveCueId(cueId);
-
-    const activeApiKey =
-      settings.model === 'deepseek-chat'
-        ? settings.deepseekApiKey.trim() || undefined
-        : settings.geminiApiKey.trim() || undefined;
+    dispatchCue({
+      type: 'START',
+      cue: {
+        id: cueId,
+        createdAt: Date.now(),
+        mode,
+        status: 'streaming',
+        text: '',
+        note: localNote,
+        model: isDemoMode ? `${settings.model} (演示排版)` : settings.model,
+        thinkingLevel: spec.supportsThinkingLevel ? settings.thinkingLevel : 'OFF',
+        ttftMs: null,
+        totalMs: null,
+        frameCount: requestPayload.screenFrames.length,
+        docCount: requestPayload.prepDocs.length,
+        isDemo: isDemoMode,
+      },
+    });
 
     let browserTtftMs: number | null = null;
-    let receivedAnyText = false;
-    let encounteredError: string | null = null;
 
     try {
-      await streamTeleprompterCue(
-        {
-          apiKey: activeApiKey,
-          model: settings.model,
-          thinkingLevel: settings.thinkingLevel,
-          mode,
-          demoMode: isDemoMode,
-          userRole,
-          replyLanguage: settings.replyLanguage,
-          prepDocs: enabledDocs,
-          transcript: recentSegments,
-          customFocus: customFocus.trim() || undefined,
-          screenFrames: framesToSend,
-        },
+      await streamTeleprompterCueJson(
+        bodyJson,
         (event) => {
           if (controller.signal.aborted) return;
 
           if (event.type === 'meta') {
-            setHistory((prev) =>
-              prev.map((item) =>
-                item.id === cueId
-                  ? {
-                      ...item,
-                      model: event.model,
-                      thinkingLevel: event.thinkingLevel,
-                      frameCount: event.frameCount,
-                      docCount: event.docCount,
-                      isDemo: event.isDemo,
-                      note: event.note,
-                    }
-                  : item,
-              ),
-            );
+            dispatchCue({
+              type: 'META',
+              id: cueId,
+              model: event.model,
+              thinkingLevel: event.thinkingLevel,
+              frameCount: event.frameCount,
+              docCount: event.docCount,
+              isDemo: event.isDemo,
+              note: event.note || localNote,
+            });
           } else if (event.type === 'text') {
-            if (!receivedAnyText) {
-              receivedAnyText = true;
+            if (browserTtftMs === null && event.delta.trim().length > 0) {
               browserTtftMs = Math.round(performance.now() - pressStartedAt);
             }
-            const measuredTtft = browserTtftMs;
-            setHistory((prev) =>
-              prev.map((item) =>
-                item.id === cueId
-                  ? {
-                      ...item,
-                      text: item.text + event.delta,
-                      ttftMs: item.ttftMs ?? measuredTtft,
-                    }
-                  : item,
-              ),
-            );
+            dispatchCue({
+              type: 'DELTA',
+              id: cueId,
+              delta: event.delta,
+              ttftMs: browserTtftMs,
+            });
           } else if (event.type === 'done') {
-            const browserTotalMs = Math.round(performance.now() - pressStartedAt);
-            setHistory((prev) =>
-              prev.map((item) =>
-                item.id === cueId
-                  ? {
-                      ...item,
-                      status: item.text.trim() ? 'done' : 'empty',
-                      // Always keep browser-measured end-to-end TTFT & total duration
-                      ttftMs: browserTtftMs ?? item.ttftMs,
-                      totalMs: browserTotalMs,
-                      usage: event.usage,
-                    }
-                  : item,
-              ),
-            );
+            dispatchCue({
+              type: 'DONE',
+              id: cueId,
+              ttftMs: browserTtftMs,
+              totalMs: Math.round(performance.now() - pressStartedAt),
+              truncated: event.truncated,
+              usage: event.usage,
+            });
           } else if (event.type === 'error') {
-            encounteredError = event.message;
             setNotice({ kind: 'error', text: event.message });
+            dispatchCue({ type: 'ERROR', id: cueId, message: event.message });
           }
         },
         controller.signal,
       );
-
-      // Finalize error state cleanly: if no text arrived and we had a previous valid cue, stay on it
-      if (encounteredError && !controller.signal.aborted) {
-        const errMsg = encounteredError;
-        setHistory((prev) => {
-          const target = prev.find((i) => i.id === cueId);
-          if (target && !target.text.trim()) {
-            const others = prev.filter((i) => i.id !== cueId);
-            if (others.length > 0) {
-              setActiveCueId(others[0].id);
-              return others;
-            }
-            return prev.map((i) =>
-              i.id === cueId ? { ...i, status: 'error', errorMessage: errMsg } : i,
-            );
-          }
-          return prev.map((i) =>
-            i.id === cueId ? { ...i, status: 'aborted', errorMessage: errMsg } : i,
-          );
-        });
-      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setHistory((prev) => {
-          const target = prev.find((i) => i.id === cueId);
-          if (target && !target.text.trim()) {
-            const others = prev.filter((i) => i.id !== cueId);
-            if (others.length > 0) setActiveCueId(others[0].id);
-            return others;
-          }
-          return prev.map((i) => (i.id === cueId ? { ...i, status: 'aborted' } : i));
-        });
+        dispatchCue({ type: 'ABORT', id: cueId });
       } else {
         const msg = err instanceof Error ? err.message : '流式请求中断';
         setNotice({ kind: 'error', text: msg });
-        setHistory((prev) => {
-          const others = prev.filter((i) => i.id !== cueId);
-          if (others.length > 0 && !receivedAnyText) {
-            setActiveCueId(others[0].id);
-            return others;
-          }
-          return prev.map((i) =>
-            i.id === cueId
-              ? { ...i, status: receivedAnyText ? 'aborted' : 'error', errorMessage: msg }
-              : i,
-          );
-        });
+        dispatchCue({ type: 'ERROR', id: cueId, message: msg });
       }
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
-        setIsStreaming(false);
       }
     }
   }, [
     segments,
     manualDraft,
     windowMinutes,
+    isDemoMode,
     interimText,
-    screenFrames,
     settings,
     prepDocs,
-    maxPayloadBytes,
     mode,
-    isDemoMode,
+    screenFrames,
     userRole,
     customFocus,
+    maxPayloadBytes,
   ]);
 
-  // Global keyboard & Bluetooth HID button listener
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Pause trigger hotkey when drawers are open, while recording a key, or on key-hold repeat
       if (isRecordingKey || docsDrawerOpen || settingsDrawerOpen || e.repeat) return;
       if (!matchesBinding(e, triggerBinding)) return;
 
@@ -719,7 +695,6 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isRecordingKey, docsDrawerOpen, settingsDrawerOpen, triggerBinding, handleTriggerCue]);
 
-  // Bluetooth MediaSession shares the exact same DoubleTapGate and drawer pause guard
   useEffect(() => {
     if (!triggerBinding.enableMediaSession || !('mediaSession' in navigator)) return;
     const triggerFromMedia = () => {
@@ -749,9 +724,13 @@ export default function App() {
   ]);
 
   const activeCue = useMemo(() => {
-    if (!activeCueId) return history[0] ?? null;
-    return history.find((item) => item.id === activeCueId) ?? history[0] ?? null;
-  }, [history, activeCueId]);
+    if (!cueState.activeCueId) return cueState.history[0] ?? null;
+    return (
+      cueState.history.find((item) => item.id === cueState.activeCueId) ??
+      cueState.history[0] ??
+      null
+    );
+  }, [cueState.history, cueState.activeCueId]);
 
   const enabledDocCount = useMemo(
     () => prepDocs.filter((d) => d.enabled).length,
@@ -766,10 +745,9 @@ export default function App() {
   return (
     <div className={`app-shell ${compactMode ? 'is-compact-shell' : ''}`}>
       <TopBar
-        isListening={isListening}
-        audioLevel={audioLevel}
+        speechStatus={speechStatus}
         speechLang={speechLang}
-        onToggleListen={() => void handleToggleListen()}
+        onToggleListen={handleToggleListen}
         onChangeSpeechLang={handleChangeSpeechLang}
         isVisionActive={isVisionActive}
         visionFrameCount={screenFrames.length}
@@ -783,6 +761,7 @@ export default function App() {
         model={settings.model}
         thinkingLevel={settings.thinkingLevel}
         demoMode={isDemoMode}
+        onExitDemoMode={handleExitDemoMode}
       />
 
       {notice && (
@@ -843,13 +822,13 @@ export default function App() {
           onChangeMode={setMode}
           customFocus={customFocus}
           onChangeCustomFocus={setCustomFocus}
-          isStreaming={isStreaming}
+          isStreaming={cueState.isStreaming}
           triggerLabel={triggerBinding.label}
           onTrigger={() => void handleTriggerCue()}
-          onStop={handleStopStreaming}
+          onStop={cancelInFlightRequest}
           activeCue={activeCue}
-          history={history}
-          onSelectHistory={setActiveCueId}
+          history={cueState.history}
+          onSelectHistory={(id) => dispatchCue({ type: 'SELECT', id })}
         />
       </div>
 

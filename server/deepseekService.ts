@@ -1,6 +1,9 @@
 import type { RespondRequest, StreamChunkEvent } from '../src/shared/types.js';
 import { buildSystemInstruction, buildTextOnlyUserPrompt } from './promptBuilder.js';
 
+const DEEPSEEK_API_URL = 'https://api.deepseek.com/chat/completions';
+const DEEPSEEK_MODEL_NAME = 'deepseek-flash';
+
 export async function streamDeepSeekResponse(
   req: RespondRequest,
   serverApiKey: string | undefined,
@@ -27,31 +30,34 @@ export async function streamDeepSeekResponse(
 
   emit({
     type: 'meta',
-    model: 'deepseek-chat',
+    model: DEEPSEEK_MODEL_NAME,
     thinkingLevel: 'OFF',
     frameCount: 0,
     docCount: activeDocs.length - skippedBinaryCount,
     isDemo: false,
     note:
       skippedParts.length > 0
-        ? `DeepSeek Chat 为纯文本极速引擎，本次已跳过 ${skippedParts.join('、')}（需看图/PDF 请切换 Gemini）。`
+        ? `DeepSeek Flash 当前为纯文本路径，已跳过 ${skippedParts.join('、')}。`
         : undefined,
   });
 
   let ttftMs: number | null = null;
+  let sawDoneMarker = false;
+  let finishReason: string | undefined;
   let usage:
     | { inputTokens?: number; outputTokens?: number; cachedTokens?: number }
     | undefined;
 
   try {
-    const response = await fetch('https://api.deepseek.com/chat/completions', {
+    const response = await fetch(DEEPSEEK_API_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: 'deepseek-chat',
+        model: DEEPSEEK_MODEL_NAME,
+        thinking: { type: 'disabled' },
         stream: true,
         stream_options: { include_usage: true },
         max_tokens: 1024,
@@ -83,6 +89,46 @@ export async function streamDeepSeekResponse(
     const decoder = new TextDecoder();
     let buffer = '';
 
+    const processLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data: ')) return;
+      const data = line.slice(6).trim();
+      if (data === '[DONE]') {
+        sawDoneMarker = true;
+        return;
+      }
+      try {
+        const parsed = JSON.parse(data) as {
+          choices?: Array<{
+            delta?: { content?: string };
+            finish_reason?: string | null;
+          }>;
+          usage?: {
+            prompt_tokens?: number;
+            completion_tokens?: number;
+            prompt_cache_hit_tokens?: number;
+          };
+        };
+        const choice = parsed.choices?.[0];
+        if (choice?.delta?.content) {
+          if (ttftMs === null) ttftMs = Date.now() - startedAt;
+          emit({ type: 'text', delta: choice.delta.content });
+        }
+        if (choice?.finish_reason) {
+          finishReason = choice.finish_reason;
+        }
+        if (parsed.usage) {
+          usage = {
+            inputTokens: parsed.usage.prompt_tokens,
+            outputTokens: parsed.usage.completion_tokens,
+            cachedTokens: parsed.usage.prompt_cache_hit_tokens,
+          };
+        }
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    };
+
     while (true) {
       const { done, value } = await reader.read();
       if (done || signal?.aborted) break;
@@ -90,52 +136,79 @@ export async function streamDeepSeekResponse(
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
-
       for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data: ')) continue;
-        const data = line.slice(6).trim();
-        if (data === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(data) as {
-            choices?: Array<{ delta?: { content?: string } }>;
-            usage?: {
-              prompt_tokens?: number;
-              completion_tokens?: number;
-              prompt_cache_hit_tokens?: number;
-            };
-          };
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (delta) {
-            if (ttftMs === null) ttftMs = Date.now() - startedAt;
-            emit({ type: 'text', delta });
-          }
-          if (parsed.usage) {
-            usage = {
-              inputTokens: parsed.usage.prompt_tokens,
-              outputTokens: parsed.usage.completion_tokens,
-              cachedTokens: parsed.usage.prompt_cache_hit_tokens,
-            };
-          }
-        } catch {
-          // ignore malformed SSE line
-        }
+        processLine(rawLine);
       }
     }
 
-    if (!signal?.aborted) {
-      emit({
-        type: 'done',
-        totalMs: Date.now() - startedAt,
-        ttftMs,
-        usage,
-      });
+    if (buffer.trim()) {
+      processLine(buffer);
     }
+
+    if (signal?.aborted) return;
+
+    // Detect premature upstream disconnect: neither [DONE] nor a provider finish_reason arrived
+    if (!sawDoneMarker && !finishReason) {
+      emit({
+        type: 'error',
+        message: 'DeepSeek 上游流提前中断（未收到结束标记），当前回答可能不完整。',
+      });
+      return;
+    }
+
+    emit({
+      type: 'done',
+      totalMs: Date.now() - startedAt,
+      ttftMs,
+      finishReason,
+      truncated: finishReason === 'length',
+      usage,
+    });
   } catch (err) {
     if (signal?.aborted) return;
     emit({
       type: 'error',
       message: err instanceof Error ? err.message : 'DeepSeek 流式连接失败',
     });
+  }
+}
+
+export async function warmupDeepSeekConnection(
+  apiKey: string,
+): Promise<{ ok: boolean; latencyMs: number; model: string; error?: string }> {
+  const t0 = Date.now();
+  try {
+    const res = await fetch(DEEPSEEK_API_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: DEEPSEEK_MODEL_NAME,
+        thinking: { type: 'disabled' },
+        max_tokens: 1,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - t0,
+        model: DEEPSEEK_MODEL_NAME,
+        error:
+          res.status === 401
+            ? 'DeepSeek API Key 无效'
+            : `连接失败 (HTTP ${res.status})`,
+      };
+    }
+    return { ok: true, latencyMs: Date.now() - t0, model: DEEPSEEK_MODEL_NAME };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - t0,
+      model: DEEPSEEK_MODEL_NAME,
+      error: err instanceof Error ? err.message : '网络连接失败',
+    };
   }
 }

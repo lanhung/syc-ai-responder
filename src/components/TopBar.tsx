@@ -1,6 +1,7 @@
 import {
   Bluetooth,
   FileText,
+  LogOut,
   Mic,
   MicOff,
   Monitor,
@@ -9,13 +10,13 @@ import {
   PanelLeftOpen,
   Settings2,
 } from 'lucide-react';
-import type { SpeechLanguage } from '../core/speechEngine';
+import type { SpeechLanguage, SpeechStatus } from '../core/speechEngine';
+import { getModelSpec } from '../shared/models';
 import type { ModelId, ThinkingLevelOption } from '../shared/types';
 import type { SettingsTab } from './SettingsDrawer';
 
 interface TopBarProps {
-  isListening: boolean;
-  audioLevel: number;
+  speechStatus: SpeechStatus;
   speechLang: SpeechLanguage;
   onToggleListen: () => void;
   onChangeSpeechLang: (lang: SpeechLanguage) => void;
@@ -31,11 +32,11 @@ interface TopBarProps {
   model: ModelId;
   thinkingLevel: ThinkingLevelOption;
   demoMode: boolean;
+  onExitDemoMode: () => void;
 }
 
 export function TopBar({
-  isListening,
-  audioLevel,
+  speechStatus,
   speechLang,
   onToggleListen,
   onChangeSpeechLang,
@@ -51,17 +52,23 @@ export function TopBar({
   model,
   thinkingLevel,
   demoMode,
+  onExitDemoMode,
 }: TopBarProps) {
-  const shortModel =
-    model === 'gemini-3.5-flash-lite'
-      ? 'Flash-Lite'
-      : model === 'deepseek-chat'
-        ? 'DeepSeek'
-        : model === 'gemini-4-hydrogen'
-          ? 'Hydrogen'
-          : 'Neon';
+  const spec = getModelSpec(model);
+  const isListening = speechStatus === 'listening';
+  const isStarting = speechStatus === 'starting';
 
-  const barMultipliers = [0.45, 0.8, 1.0, 0.75, 0.5];
+  const micLabel = compactMode
+    ? isListening
+      ? '麦开'
+      : isStarting
+        ? '启动…'
+        : '麦克风'
+    : isListening
+      ? '麦克风转写中'
+      : isStarting
+        ? '麦克风启动中…'
+        : '麦克风转写';
 
   return (
     <header className={`topbar ${compactMode ? 'is-compact' : ''}`}>
@@ -73,8 +80,8 @@ export function TopBar({
           <h1 className="brand-title">CueFlow</h1>
           {!compactMode && (
             <span className="brand-tag">
-              {shortModel}
-              {model !== 'deepseek-chat' ? ` · ${thinkingLevel}` : ''}
+              {spec.shortLabel}
+              {spec.supportsThinkingLevel ? ` · ${thinkingLevel}` : ''}
               {demoMode ? ' · 演示' : ''}
             </span>
           )}
@@ -85,37 +92,13 @@ export function TopBar({
         <button
           id="btn-toggle-mic"
           type="button"
-          className={`ctrl-btn ${isListening ? 'is-active' : ''}`}
+          className={`ctrl-btn ${isListening ? 'is-active' : isStarting ? 'is-amber' : ''}`}
           onClick={onToggleListen}
           title="开启/停止本机麦克风实时转写（戴耳机时远端会议音频不会自动混入）"
         >
-          {isListening ? <Mic size={15} /> : <MicOff size={15} />}
-          <span>
-            {compactMode
-              ? isListening
-                ? '麦开'
-                : '麦克风'
-              : isListening
-                ? '麦克风转写中'
-                : '麦克风转写'}
-          </span>
-          {isListening && (
-            <span className="level-meter" aria-hidden="true">
-              {barMultipliers.map((mult, idx) => {
-                const h = Math.max(3, Math.round(audioLevel * mult * 14));
-                return (
-                  <span
-                    key={idx}
-                    className="level-bar"
-                    style={{
-                      height: `${h}px`,
-                      opacity: audioLevel > 0.04 ? 0.95 : 0.35,
-                    }}
-                  />
-                );
-              })}
-            </span>
-          )}
+          {isListening || isStarting ? <Mic size={15} /> : <MicOff size={15} />}
+          <span>{micLabel}</span>
+          {isListening && <span className="live-dot" aria-hidden="true" />}
         </button>
 
         {!compactMode && (
@@ -155,6 +138,19 @@ export function TopBar({
       </div>
 
       <div className="topbar-right">
+        {demoMode && (
+          <button
+            id="btn-topbar-exit-demo"
+            type="button"
+            className="ctrl-btn is-amber"
+            onClick={onExitDemoMode}
+            title="当前处于排版演示模式，点击立即退回正式会议"
+          >
+            <LogOut size={14} />
+            <span>{compactMode ? '退演示' : '退出演示'}</span>
+          </button>
+        )}
+
         <button
           id="btn-open-docs"
           type="button"

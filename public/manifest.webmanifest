@@ -1,7 +1,7 @@
 {
   "name": "CueFlow · 实时 AI 会议提词副驾",
   "short_name": "CueFlow",
-  "description": "实时语音监听 + 共享屏幕视觉流 + 会议资料预载 + 一键/蓝牙按钮触发 Gemini 4 Neon 提词器",
+  "description": "实时语音转写 + 共享屏幕视觉流 + 会议资料预载 + 一键/蓝牙纽扣触发的 AI 会议提词副驾",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#111214",

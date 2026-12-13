@@ -10,18 +10,24 @@ export interface ParsedCue {
 }
 
 const LEAD_HEADING_RE =
-  /^#{1,4}\s*(立刻开口|直接接话|直接回答|开场|开口|Opening|Direct\s*Reply|Direct\s*Answer|Spoken(\s*Lead-?In)?|Lead-?In|Answer|Reply)(?:\s*$|\s|[:：·(（-])/i;
+  /^#{1,4}\s*(?:立刻开口|直接接话|直接回答|开场|开口|Opening|Direct\s*Reply|Direct\s*Answer|Spoken(?:\s*Lead-?In)?|Lead-?In|Answer|Reply)(?:\s*[:：\-—·]\s*(.+)|\s*)$/i;
 const BULLETS_HEADING_RE =
-  /^#{1,4}\s*(核心要点|要点|支撑要点|Key\s*Points|Bullets|Points|Takeaways|Supporting\s*Points)(?:\s*$|\s|[:：·(（-])/i;
+  /^#{1,4}\s*(?:核心要点|要点|支撑要点|Key\s*Points|Bullets|Points|Takeaways|Supporting\s*Points)(?:\s*[:：\-—·]\s*(.+)|\s*)$/i;
 const GROUNDING_HEADING_RE =
-  /^#{1,4}\s*(资料\s*[/／&]\s*屏幕依据|资料依据|屏幕依据|依据|参考|来源|Grounding|Sources?|References?|Evidence|Basis)(?:\s*$|\s|[:：·(（-])/i;
+  /^#{1,4}\s*(?:资料\s*[/／&]\s*屏幕依据|资料依据|屏幕依据|依据|参考|来源|Grounding|Sources?|References?|Evidence|Basis)(?:\s*[:：\-—·]\s*(.+)|\s*)$/i;
 const ANY_HEADING_RE = /^#{1,4}\s+\S/;
+
+function pushInlineBody(target: string[], inlineText: string | undefined, isQuote: boolean): void {
+  const cleaned = inlineText?.trim();
+  if (!cleaned) return;
+  target.push(isQuote ? cleaned.replace(/^>\s*/, '') : cleaned.replace(/^[-*•]\s*/, ''));
+}
 
 /**
  * Incrementally parses teleprompter markdown while guaranteeing zero dropped text:
- * - Recognizes common Chinese & English section headings (including Opening / Sources)
+ * - Recognizes common Chinese & English headings AND preserves same-line trailing content (e.g. `### Opening: No, ...`)
  * - Captures unheaded opening lines into `leadIn`
- * - Falls back to raw rendering if an unrecognized structure would hide the opening sentence
+ * - Falls back to raw rendering if an unrecognized structure would hide content
  */
 export function parseTeleprompterMarkdown(raw: string): ParsedCue {
   const leadInLines: string[] = [];
@@ -36,26 +42,31 @@ export function parseTeleprompterMarkdown(raw: string): ParsedCue {
     const line = rawLine.trim();
     if (!line) continue;
 
-    if (LEAD_HEADING_RE.test(line)) {
+    const leadMatch = LEAD_HEADING_RE.exec(line);
+    if (leadMatch) {
       section = 'lead';
+      pushInlineBody(leadInLines, leadMatch[1], true);
       continue;
     }
-    if (BULLETS_HEADING_RE.test(line)) {
+
+    const bulletMatch = BULLETS_HEADING_RE.exec(line);
+    if (bulletMatch) {
       section = 'bullets';
+      pushInlineBody(bullets, bulletMatch[1], false);
       continue;
     }
-    if (GROUNDING_HEADING_RE.test(line)) {
+
+    const groundMatch = GROUNDING_HEADING_RE.exec(line);
+    if (groundMatch) {
       section = 'grounding';
+      pushInlineBody(grounding, groundMatch[1], false);
       continue;
     }
+
     if (ANY_HEADING_RE.test(line)) {
-      // Unrecognized heading: if we haven't found a lead-in yet, treat first unknown section as lead
-      if (leadInLines.length === 0 && bullets.length === 0 && grounding.length === 0) {
-        section = 'lead';
-      } else {
-        section = 'unknown';
-        droppedOrUnknownHeading = true;
-      }
+      // Unrecognized heading: mark fallback so nothing is silently omitted or misclassified
+      section = 'unknown';
+      droppedOrUnknownHeading = true;
       continue;
     }
 
@@ -71,7 +82,6 @@ export function parseTeleprompterMarkdown(raw: string): ParsedCue {
   }
 
   const leadIn = leadInLines.join(' ').trim();
-  // Only render structured cards if we reliably captured a lead-in AND did not drop any unknown section
   const isReliableStructured = Boolean(leadIn) && !droppedOrUnknownHeading;
 
   return {
@@ -101,6 +111,45 @@ export async function fetchServerHealth(): Promise<ServerHealth | null> {
   }
 }
 
+export interface WarmupResult {
+  ok: boolean;
+  latencyMs?: number;
+  model?: string;
+  error?: string;
+}
+
+export async function warmupModelConnection(
+  model: ModelId,
+  apiKey?: string,
+): Promise<WarmupResult> {
+  try {
+    const res = await fetch('/api/warmup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, apiKey }),
+    });
+    const data = (await res.json().catch(() => null)) as WarmupResult | null;
+    if (!data) {
+      return { ok: false, error: `连接检测失败 (HTTP ${res.status})` };
+    }
+    return data;
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : '无法连接到本地代理服务',
+    };
+  }
+}
+
+export function serializeAndMeasureRequest(request: RespondRequest): {
+  bodyJson: string;
+  byteLength: number;
+} {
+  const bodyJson = JSON.stringify(request);
+  const byteLength = new TextEncoder().encode(bodyJson).length;
+  return { bodyJson, byteLength };
+}
+
 async function extractErrorMessage(res: Response): Promise<string> {
   const contentType = res.headers.get('content-type') || '';
   const bodyText = await res.text().catch(() => '');
@@ -119,20 +168,19 @@ async function extractErrorMessage(res: Response): Promise<string> {
     return '本次请求内容超过服务端 25 MiB 上限，请取消勾选部分大文件或减少截屏帧数后重试。';
   }
 
-  // Strip HTML tags so raw Express/proxy HTML pages never leak into the UI banner
   const cleaned = bodyText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
   return cleaned ? cleaned.slice(0, 180) : `请求失败 (HTTP ${res.status})`;
 }
 
-export async function streamTeleprompterCue(
-  request: RespondRequest,
+export async function streamTeleprompterCueJson(
+  bodyJson: string,
   onEvent: (event: StreamChunkEvent) => void,
   signal: AbortSignal,
 ): Promise<void> {
   const res = await fetch('/api/respond', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(request),
+    body: bodyJson,
     signal,
   });
 

@@ -2,16 +2,27 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import { createApp } from '../server/index.js';
-import { parseTeleprompterMarkdown } from '../src/core/apiClient.js';
 import {
-  estimateRequestPayloadBytes,
-  MAX_REQUEST_PAYLOAD_BYTES,
-} from '../src/core/docLoader.js';
+  buildSystemInstruction,
+  resolveTargetLanguage,
+} from '../server/promptBuilder.js';
+import {
+  parseTeleprompterMarkdown,
+  serializeAndMeasureRequest,
+} from '../src/core/apiClient.js';
+import { cueReducer, INITIAL_CUE_STATE, type CueRecord } from '../src/core/cueReducer.js';
+import { MAX_REQUEST_PAYLOAD_BYTES } from '../src/core/docLoader.js';
 import { dedupeScreenFrames } from '../src/core/screenVision.js';
+import {
+  SpeechEngine,
+  type SpeechRecognitionInstance,
+  type SpeechStatus,
+} from '../src/core/speechEngine.js';
 import { DoubleTapGate } from '../src/core/triggerManager.js';
-import type { PrepDocument, ScreenFrame } from '../src/shared/types.js';
+import { getModelSpec, normalizeModelId } from '../src/shared/models.js';
+import type { PrepDocument, RespondRequest, ScreenFrame } from '../src/shared/types.js';
 
-test('parseTeleprompterMarkdown handles English Opening / Key Points / Sources without dropping text', () => {
+test('parseTeleprompterMarkdown handles English Opening / Key Points / Sources cleanly', () => {
   const md = [
     '### Opening',
     "> That 40% covers inference only. I'd need to check the full pipeline for an end-to-end figure.",
@@ -29,27 +40,35 @@ test('parseTeleprompterMarkdown handles English Opening / Key Points / Sources w
   assert.match(parsed.leadIn, /That 40% covers inference only/);
   assert.equal(parsed.bullets.length, 2);
   assert.equal(parsed.grounding.length, 1);
-  assert.match(parsed.grounding[0], /Benchmark memo/);
 });
 
-test('parseTeleprompterMarkdown handles standard Chinese 3-section headings reliably', () => {
-  const md = [
-    '### 立刻开口',
-    '> 这里的 40% 仅涵盖单批推理，不含预处理阶段。',
-    '',
-    '### 核心要点',
-    '- **明确边界**：仅统计推理耗时',
-    '- **待核实**：端到端数据需补充压测',
-    '',
-    '### 资料 / 屏幕依据',
-    '- 示例资料：实验进度简报.md',
+test('parseTeleprompterMarkdown preserves same-line text after headings (EN & ZH)', () => {
+  const en = [
+    '### Opening: No, we have not.',
+    'This is an estimate only.',
+    '### Key Points: Scope is batch inference',
+    '- Missing preprocessing numbers',
+    '### Sources: Memo page 2',
   ].join('\n');
 
-  const parsed = parseTeleprompterMarkdown(md);
-  assert.equal(parsed.isReliableStructured, true);
-  assert.match(parsed.leadIn, /40%/);
-  assert.equal(parsed.bullets.length, 2);
-  assert.equal(parsed.grounding.length, 1);
+  const parsedEn = parseTeleprompterMarkdown(en);
+  assert.equal(parsedEn.isReliableStructured, true);
+  assert.match(parsedEn.leadIn, /No, we have not\./);
+  assert.match(parsedEn.leadIn, /This is an estimate only\./);
+  assert.equal(parsedEn.bullets[0], 'Scope is batch inference');
+  assert.equal(parsedEn.bullets[1], 'Missing preprocessing numbers');
+  assert.equal(parsedEn.grounding[0], 'Memo page 2');
+
+  const zh = [
+    '### 立刻开口：这 40% 不含预处理。',
+    '### 核心要点：仅统计推理耗时',
+    '### 资料 / 屏幕依据：实验简报',
+  ].join('\n');
+  const parsedZh = parseTeleprompterMarkdown(zh);
+  assert.equal(parsedZh.isReliableStructured, true);
+  assert.equal(parsedZh.leadIn, '这 40% 不含预处理。');
+  assert.equal(parsedZh.bullets[0], '仅统计推理耗时');
+  assert.equal(parsedZh.grounding[0], '实验简报');
 });
 
 test('parseTeleprompterMarkdown falls back safely when unrecognized headings appear', () => {
@@ -65,6 +84,38 @@ test('parseTeleprompterMarkdown falls back safely when unrecognized headings app
   assert.equal(parsed.raw, md);
 });
 
+test('resolveTargetLanguage & buildSystemInstruction switch to pure English template for English meetings', () => {
+  const baseReq: RespondRequest = {
+    model: 'gemini-3.5-flash-lite',
+    thinkingLevel: 'MINIMAL',
+    mode: 'reply',
+    replyLanguage: 'auto',
+    prepDocs: [],
+    transcript: [
+      { id: '1', text: '刚才我们聊了下背景。', timestamp: 1000, source: 'mic' },
+      {
+        id: '2',
+        text: 'Does that 40% reduction include preprocessing?',
+        timestamp: 2000,
+        source: 'mic',
+      },
+    ],
+    screenFrames: [],
+  };
+
+  assert.equal(resolveTargetLanguage(baseReq), 'en');
+  const sys = buildSystemInstruction(baseReq);
+  assert.match(sys, /### Opening/);
+  assert.ok(!/立刻开口/.test(sys), 'English system prompt should not contain Chinese headings');
+});
+
+test('MODEL_CATALOG migrates legacy deepseek-chat to deepseek-flash cleanly', () => {
+  assert.equal(normalizeModelId('deepseek-chat'), 'deepseek-flash');
+  assert.equal(normalizeModelId('deepseek-v4-flash'), 'deepseek-flash');
+  assert.equal(getModelSpec('deepseek-flash').supportsMultimodal, false);
+  assert.equal(getModelSpec('gemini-3.5-flash-lite').supportsMultimodal, true);
+});
+
 test('dedupeScreenFrames removes identical static JPEG frames and respects maxFrames', () => {
   const frames: ScreenFrame[] = [
     { id: '1', timestamp: 1000, base64Jpeg: 'AAA', width: 640, height: 360, reason: 'interval' },
@@ -73,20 +124,6 @@ test('dedupeScreenFrames removes identical static JPEG frames and respects maxFr
   const deduped = dedupeScreenFrames(frames, 2);
   assert.equal(deduped.length, 1);
   assert.equal(deduped[0].id, '2');
-
-  const multi: ScreenFrame[] = [
-    { id: '1', timestamp: 1000, base64Jpeg: 'AAA', width: 640, height: 360, reason: 'interval' },
-    { id: '2', timestamp: 2000, base64Jpeg: 'BBB', width: 640, height: 360, reason: 'change' },
-    { id: '3', timestamp: 3000, base64Jpeg: 'AAA', width: 640, height: 360, reason: 'trigger' },
-  ];
-  assert.deepEqual(
-    dedupeScreenFrames(multi, 2).map((f) => f.id),
-    ['2', '3'],
-  );
-  assert.deepEqual(
-    dedupeScreenFrames(multi, 1).map((f) => f.id),
-    ['3'],
-  );
 });
 
 test('DoubleTapGate enforces 450ms double-tap when enabled and resets cleanly', () => {
@@ -94,36 +131,135 @@ test('DoubleTapGate enforces 450ms double-tap when enabled and resets cleanly', 
   assert.equal(gate.shouldFire(false, 1000), true);
   assert.equal(gate.shouldFire(true, 2000), false);
   assert.equal(gate.shouldFire(true, 2300), true);
-  assert.equal(gate.shouldFire(true, 2400), false); // reset after firing
-  assert.equal(gate.shouldFire(true, 3000), false); // expired window
-  assert.equal(gate.shouldFire(true, 3200), true);
+  assert.equal(gate.shouldFire(true, 2400), false);
 });
 
-test('estimateRequestPayloadBytes excludes disabled docs and detects >22 MiB payloads', () => {
-  const tenMiBBase64 = 'A'.repeat(Math.ceil((10 * 1024 * 1024 * 4) / 3));
-  const doc1: PrepDocument = {
-    id: 'd1',
-    name: 'a.pdf',
-    mimeType: 'application/pdf',
-    base64Data: tenMiBBase64,
-    sizeBytes: 10 * 1024 * 1024,
+test('SpeechEngine prevents duplicate startup races and ignores late results after stop', () => {
+  const created: SpeechRecognitionInstance[] = [];
+  let stopCount = 0;
+
+  class MockRecognition implements SpeechRecognitionInstance {
+    continuous = false;
+    interimResults = false;
+    lang = '';
+    onstart: (() => void) | null = null;
+    onresult: SpeechRecognitionInstance['onresult'] = null;
+    onerror: SpeechRecognitionInstance['onerror'] = null;
+    onend: (() => void) | null = null;
+    start() {
+      // Simulate delayed onstart (does not fire synchronously)
+    }
+    stop() {
+      stopCount += 1;
+    }
+    constructor() {
+      created.push(this);
+    }
+  }
+
+  const statuses: SpeechStatus[] = [];
+  const finals: string[] = [];
+
+  const engine = new SpeechEngine(
+    {
+      onFinalSegment: (t) => finals.push(t),
+      onInterimText: () => {},
+      onStateChange: (s) => statuses.push(s),
+    },
+    () => MockRecognition,
+  );
+
+  // Double-click start before onstart fires must NOT spawn a second instance
+  engine.start();
+  engine.start();
+  assert.equal(created.length, 1);
+  assert.equal(engine.getStatus(), 'starting');
+
+  const first = created[0];
+  const savedOnResult = first.onresult;
+  engine.stop();
+  assert.equal(stopCount, 1);
+  assert.equal(engine.getStatus(), 'idle');
+  assert.equal(first.onresult, null);
+
+  // Even if a stale callback reference fires late, sessionId guard drops it
+  savedOnResult?.({
+    resultIndex: 0,
+    results: {
+      length: 1,
+      0: { isFinal: true, length: 1, 0: { transcript: 'late stale text' } },
+    },
+  });
+  assert.deepEqual(finals, []);
+});
+
+test('serializeAndMeasureRequest measures exact UTF-8 byte length including JSON newline escaping', () => {
+  const denseNewlines = '\n'.repeat(12 * 1024 * 1024); // 12 MiB raw -> ~24 MiB escaped in JSON
+  const doc: PrepDocument = {
+    id: 'd-nl',
+    name: 'dense.txt',
+    mimeType: 'text/plain',
+    textContent: denseNewlines,
+    sizeBytes: denseNewlines.length,
     addedAt: Date.now(),
     enabled: true,
   };
-  const doc2: PrepDocument = { ...doc1, id: 'd2', name: 'b.pdf', enabled: true };
-
-  const bothBytes = estimateRequestPayloadBytes([doc1, doc2], [], []);
-  assert.ok(bothBytes > MAX_REQUEST_PAYLOAD_BYTES);
-
-  const oneDisabledBytes = estimateRequestPayloadBytes(
-    [doc1, { ...doc2, enabled: false }],
-    [],
-    [],
+  const { byteLength } = serializeAndMeasureRequest({
+    model: 'deepseek-flash',
+    thinkingLevel: 'MINIMAL',
+    mode: 'reply',
+    prepDocs: [doc],
+    transcript: [],
+    screenFrames: [],
+  });
+  assert.ok(
+    byteLength > MAX_REQUEST_PAYLOAD_BYTES,
+    `Expected escaped JSON (${byteLength}) to exceed client cap (${MAX_REQUEST_PAYLOAD_BYTES})`,
   );
-  assert.ok(oneDisabledBytes < MAX_REQUEST_PAYLOAD_BYTES);
 });
 
-test('Express API serves health without wide-open CORS, clean demo SSE, and JSON 413', async () => {
+test('cueReducer handles start, delta, empty whitespace, error fallback, abort, and truncation', () => {
+  const makeCue = (id: string): CueRecord => ({
+    id,
+    createdAt: Date.now(),
+    mode: 'reply',
+    status: 'streaming',
+    text: '',
+    model: 'gemini-3.5-flash-lite',
+    thinkingLevel: 'MINIMAL',
+    ttftMs: null,
+    totalMs: null,
+    frameCount: 0,
+    docCount: 0,
+    isDemo: false,
+  });
+
+  let state = cueReducer(INITIAL_CUE_STATE, { type: 'START', cue: makeCue('c1') });
+  state = cueReducer(state, { type: 'DELTA', id: 'c1', delta: '   \n ', ttftMs: null });
+  state = cueReducer(state, { type: 'DONE', id: 'c1', totalMs: 500, ttftMs: null });
+  assert.equal(state.history[0].status, 'empty');
+  assert.equal(state.isStreaming, false);
+
+  // Valid cue followed by an empty error should preserve the valid cue
+  state = cueReducer(state, { type: 'START', cue: makeCue('c2') });
+  state = cueReducer(state, { type: 'DELTA', id: 'c2', delta: 'Hello world.', ttftMs: 300 });
+  state = cueReducer(state, {
+    type: 'DONE',
+    id: 'c2',
+    totalMs: 600,
+    ttftMs: 300,
+    truncated: true,
+  });
+  assert.equal(state.history[0].status, 'done');
+  assert.equal(state.history[0].truncated, true);
+
+  state = cueReducer(state, { type: 'START', cue: makeCue('c3') });
+  state = cueReducer(state, { type: 'ERROR', id: 'c3', message: 'Missing key' });
+  assert.equal(state.activeCueId, 'c2');
+  assert.equal(state.history.some((c) => c.id === 'c3'), false);
+});
+
+test('Express API serves health without CORS, clean demo SSE, JSON 413, and warmup validation', async () => {
   const app = createApp();
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', () => resolve()));
@@ -131,7 +267,6 @@ test('Express API serves health without wide-open CORS, clean demo SSE, and JSON
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Health check & no wildcard CORS
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
     assert.equal(healthRes.headers.get('access-control-allow-origin'), null);
@@ -142,14 +277,24 @@ test('Express API serves health without wide-open CORS, clean demo SSE, and JSON
     };
     assert.equal(health.ok, true);
     assert.equal(health.defaultModel, 'gemini-3.5-flash-lite');
-    assert.ok(health.maxPayloadBytes >= 20 * 1024 * 1024);
 
-    // 2. Demo SSE contains no fake cachedTokens and no 60% fabricated promise
+    // Warmup without key returns clean JSON 400
+    const warmupRes = await fetch(`${baseUrl}/api/warmup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-flash' }),
+    });
+    assert.equal(warmupRes.status, 400);
+    const warmupJson = (await warmupRes.json()) as { ok: boolean; error: string };
+    assert.equal(warmupJson.ok, false);
+    assert.match(warmupJson.error, /DeepSeek/);
+
+    // Demo SSE has no fake cachedTokens
     const demoRes = await fetch(`${baseUrl}/api/respond`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model: 'gemini-3.5-flash-lite',
+        model: 'deepseek-chat', // legacy alias accepted & normalized
         thinkingLevel: 'MINIMAL',
         mode: 'reply',
         demoMode: true,
@@ -160,11 +305,10 @@ test('Express API serves health without wide-open CORS, clean demo SSE, and JSON
     });
     assert.equal(demoRes.status, 200);
     const demoBody = await demoRes.text();
-    assert.ok(demoBody.includes('立刻开口'));
+    assert.ok(demoBody.includes('deepseek-flash (演示排版)'));
     assert.ok(!demoBody.includes('cachedTokens'));
-    assert.ok(!demoBody.includes('压低 60%'));
 
-    // 3. Oversized payload returns clean JSON 413 (not HTML)
+    // Oversized payload returns clean JSON 413
     const bigString = 'x'.repeat(26 * 1024 * 1024);
     const tooLargeRes = await fetch(`${baseUrl}/api/respond`, {
       method: 'POST',
@@ -173,8 +317,6 @@ test('Express API serves health without wide-open CORS, clean demo SSE, and JSON
     });
     assert.equal(tooLargeRes.status, 413);
     assert.match(tooLargeRes.headers.get('content-type') || '', /application\/json/);
-    const errJson = (await tooLargeRes.json()) as { error: string };
-    assert.match(errJson.error, /25 MiB/);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

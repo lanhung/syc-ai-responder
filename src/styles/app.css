@@ -136,20 +136,13 @@
   color: var(--text-primary);
 }
 
-/* Audio Level Meter */
-.level-meter {
-  display: inline-flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 14px;
-  width: 18px;
-}
-
-.level-bar {
-  width: 2.5px;
-  border-radius: 2px;
+/* Minimal Live Mic Indicator */
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
   background: var(--accent-emerald);
-  transition: height 75ms linear, opacity 120ms linear;
+  flex-shrink: 0;
 }
 
 /* Status Banner (errors / notices) */

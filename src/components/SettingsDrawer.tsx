@@ -1,10 +1,17 @@
-import { Bluetooth, Radio, Sparkles, X } from 'lucide-react';
-import { useEffect } from 'react';
+import { Activity, Bluetooth, Radio, Sparkles, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { warmupModelConnection, type WarmupResult } from '../core/apiClient';
 import {
   BLUETOOTH_PRESETS,
   formatKeyboardEventLabel,
   type TriggerBinding,
 } from '../core/triggerManager';
+import {
+  ADVANCED_MODELS,
+  getModelSpec,
+  normalizeThinkingLevel,
+  PRIMARY_MODELS,
+} from '../shared/models';
 import type { ModelId, ThinkingLevelOption } from '../shared/types';
 
 export type SettingsTab = 'model' | 'trigger';
@@ -38,6 +45,13 @@ interface SettingsDrawerProps {
   onSetRecordingKey: (recording: boolean) => void;
 }
 
+const THINKING_LABELS: Record<ThinkingLevelOption, string> = {
+  MINIMAL: 'MINIMAL（默认推荐 · 近零思考，降低延迟）',
+  LOW: 'LOW（较快响应）',
+  MEDIUM: 'MEDIUM（均衡深度）',
+  HIGH: 'HIGH（深度思考 · 等待较久）',
+};
+
 export function SettingsDrawer({
   open,
   activeTab,
@@ -55,7 +69,9 @@ export function SettingsDrawer({
   isRecordingKey,
   onSetRecordingKey,
 }: SettingsDrawerProps) {
-  // Capture key binding when recording; Escape ALWAYS cancels recording and is never bound!
+  const [warmingUp, setWarmingUp] = useState(false);
+  const [warmupResult, setWarmupResult] = useState<WarmupResult | null>(null);
+
   useEffect(() => {
     if (!open || !isRecordingKey) return;
 
@@ -88,7 +104,6 @@ export function SettingsDrawer({
     };
   }, [open, isRecordingKey, triggerBinding, onUpdateTriggerBinding, onSetRecordingKey]);
 
-  // Close drawer with Escape when not actively recording a key
   useEffect(() => {
     if (!open || isRecordingKey) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -102,8 +117,21 @@ export function SettingsDrawer({
 
   if (!open) return null;
 
-  const isGemini4 = settings.model.startsWith('gemini-4');
-  const isDeepSeek = settings.model === 'deepseek-chat';
+  const spec = getModelSpec(settings.model);
+  const isDeepSeek = spec.provider === 'deepseek';
+  const hasServerKey = isDeepSeek ? hasServerDeepSeekKey : hasServerGeminiKey;
+  const activeKeyValue = isDeepSeek ? settings.deepseekApiKey : settings.geminiApiKey;
+
+  const handleWarmup = async () => {
+    setWarmingUp(true);
+    setWarmupResult(null);
+    const res = await warmupModelConnection(
+      settings.model,
+      activeKeyValue.trim() || undefined,
+    );
+    setWarmupResult(res);
+    setWarmingUp(false);
+  };
 
   return (
     <div
@@ -170,34 +198,32 @@ export function SettingsDrawer({
                   value={settings.model}
                   onChange={(e) => {
                     const nextModel = e.target.value as ModelId;
-                    let nextThinking = settings.thinkingLevel;
-                    if (nextModel === 'gemini-3.5-flash-lite') {
-                      nextThinking = 'MINIMAL';
-                    } else if (nextModel.startsWith('gemini-4') && nextThinking === 'MINIMAL') {
-                      nextThinking = 'LOW';
-                    }
-                    onUpdateSettings({ model: nextModel, thinkingLevel: nextThinking });
+                    setWarmupResult(null);
+                    onUpdateSettings({
+                      model: nextModel,
+                      thinkingLevel: normalizeThinkingLevel(nextModel, undefined),
+                    });
                   }}
                 >
-                  <option value="gemini-3.5-flash-lite">
-                    Gemini 3.5 Flash-Lite（默认极速 · 首字 ~0.4s · 支持截屏/PDF）
-                  </option>
-                  <option value="deepseek-chat">
-                    DeepSeek Chat（极速纯文本 · 首字 ~0.5s · 国内直连）
-                  </option>
-                  <option value="gemini-4-hydrogen">
-                    Gemini 4 Hydrogen（均衡多模态 · 首字 ~2.4s）
-                  </option>
-                  <option value="gemini-4-neon">
-                    Gemini 4 Neon（深度分析多模态 · 首字 ~6s · 付费层）
-                  </option>
+                  <optgroup label="实时会议推荐">
+                    {PRIMARY_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="高级 / 深度推理模型（思考耗时更长）">
+                    {ADVANCED_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
-                <p className="field-help">
-                  实测开会接话首选 Flash-Lite 或 DeepSeek（0.4–0.5 秒首字）；Neon 思考更深但首字约 6 秒，适合复杂资料分析。
-                </p>
+                <p className="field-help">{spec.description}</p>
               </div>
 
-              {!isDeepSeek && (
+              {spec.supportsThinkingLevel && (
                 <div className="field-group">
                   <label htmlFor="select-thinking" className="field-label">
                     <span>Thinking Level（推理深度）</span>
@@ -212,15 +238,14 @@ export function SettingsDrawer({
                       })
                     }
                   >
-                    {!isGemini4 && (
-                      <option value="MINIMAL">MINIMAL（默认推荐 · 近零思考，最低延迟）</option>
-                    )}
-                    <option value="LOW">LOW（Gemini 4 默认推荐 · 较快响应）</option>
-                    <option value="MEDIUM">MEDIUM（均衡深度）</option>
-                    <option value="HIGH">HIGH（深度思考 · 等待较久）</option>
+                    {spec.allowedThinkingLevels.map((lvl) => (
+                      <option key={lvl} value={lvl}>
+                        {THINKING_LABELS[lvl]}
+                      </option>
+                    ))}
                   </select>
                   <p className="field-help">
-                    实时提词默认使用最低可用档位以压低首字延迟，可根据需要手动调高。
+                    默认使用当前模型最低可用档位以降低首字等待，可按需手动调高。
                   </p>
                 </div>
               )}
@@ -228,37 +253,61 @@ export function SettingsDrawer({
               <div className="field-group">
                 <label htmlFor="input-api-key" className="field-label">
                   <span>{isDeepSeek ? 'DeepSeek API Key' : 'Gemini API Key'}</span>
-                  {(isDeepSeek ? hasServerDeepSeekKey : hasServerGeminiKey) && (
-                    <span className="telemetry-highlight">后端 .env 已配置</span>
-                  )}
+                  {hasServerKey && <span className="telemetry-highlight">后端 .env 已配置</span>}
                 </label>
                 <input
                   id="input-api-key"
                   type="password"
                   className="text-input"
-                  value={isDeepSeek ? settings.deepseekApiKey : settings.geminiApiKey}
-                  onChange={(e) =>
+                  value={activeKeyValue}
+                  onChange={(e) => {
+                    setWarmupResult(null);
                     onUpdateSettings(
                       isDeepSeek
                         ? { deepseekApiKey: e.target.value }
                         : { geminiApiKey: e.target.value },
-                    )
-                  }
+                    );
+                  }}
                   placeholder={
-                    (isDeepSeek ? hasServerDeepSeekKey : hasServerGeminiKey)
+                    hasServerKey
                       ? '留空则直接使用后端 .env 配置'
                       : isDeepSeek
                         ? '粘贴 sk-...（默认仅存本次页面内存）'
                         : '粘贴 AIza...（默认仅存本次页面内存）'
                   }
                 />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 2 }}>
+                  <button
+                    id="btn-warmup-conn"
+                    type="button"
+                    className="ctrl-btn"
+                    disabled={warmingUp}
+                    onClick={() => void handleWarmup()}
+                    title="发送一次极简探测，会前验证 Key 并提前完成首次连接握手"
+                  >
+                    <Activity size={14} />
+                    <span>{warmingUp ? '正在测试连接…' : '会前测试连接 / 预热'}</span>
+                  </button>
+                  {warmupResult && (
+                    <span
+                      className="doc-meta"
+                      style={{
+                        color: warmupResult.ok ? 'var(--accent-emerald)' : 'var(--accent-crimson)',
+                      }}
+                    >
+                      {warmupResult.ok
+                        ? `连接正常 · ${((warmupResult.latencyMs || 0) / 1000).toFixed(2)}s`
+                        : warmupResult.error || '连接失败'}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <label className="toggle-row">
                 <div>
                   <div style={{ fontSize: 13, fontWeight: 500 }}>在当前浏览器记住密钥</div>
                   <div className="field-help">
-                    默认关闭（仅保留在当前页面内存，刷新即清空；个人电脑推荐优先配到 .env）
+                    默认关闭（仅保留在本次页面内存，刷新即清空；个人电脑推荐优先配到 .env）
                   </div>
                 </div>
                 <input
@@ -285,9 +334,9 @@ export function SettingsDrawer({
                     })
                   }
                 >
-                  <option value="auto">跟随对话语言（自动）</option>
-                  <option value="zh">始终输出中文提词</option>
-                  <option value="en">Always output English cues</option>
+                  <option value="auto">跟随最后一句对话语言（自动）</option>
+                  <option value="zh">固定输出中文提词</option>
+                  <option value="en">Fixed English cues（英文组会推荐）</option>
                 </select>
               </div>
 
@@ -302,7 +351,7 @@ export function SettingsDrawer({
                 >
                   <span>
                     <strong>排版演示模式：</strong>
-                    {isDemoMode ? '当前运行中（与正式会议完全隔离）' : '未开启'}
+                    {isDemoMode ? '运行中（与正式会议完全隔离）' : '未开启'}
                   </span>
                   <button
                     type="button"
@@ -428,7 +477,7 @@ export function SettingsDrawer({
                     onUpdateSettings({ visionIntervalMs: Number(e.target.value) })
                   }
                 >
-                  <option value={0}>仅在按下提词键的瞬间截屏（最省 Token）</option>
+                  <option value={0}>仅在按下提词键的瞬间截屏（最省流量）</option>
                   <option value={3000}>每 3 秒检测画面变化并抽帧</option>
                   <option value={5000}>每 5 秒检测画面变化并抽帧（推荐）</option>
                   <option value={10000}>每 10 秒检测画面变化并抽帧</option>
@@ -441,12 +490,12 @@ export function SettingsDrawer({
                     onUpdateSettings({ visionMaxFrames: Number(e.target.value) })
                   }
                 >
-                  <option value={1}>每次提词附带最新 1 帧（默认推荐，更快更省）</option>
+                  <option value={1}>每次提词附带最新 1 帧（默认推荐）</option>
                   <option value={2}>每次提词附带最近 2 帧（自动去重）</option>
                   <option value={3}>每次提词附带最近 3 帧（自动去重）</option>
                 </select>
                 <p className="field-help">
-                  停止共享屏幕（含点击浏览器停止条）会立刻清空所有截屏缓存，保证后续提词绝不附带旧画面。
+                  停止共享屏幕（含浏览器停止条）会立刻清空截屏缓存；选择纯文本模型时浏览器端会直接跳过截屏不上传。
                 </p>
               </div>
             </>
